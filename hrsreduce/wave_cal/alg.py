@@ -16,6 +16,11 @@ from numpy.polynomial.chebyshev import chebvander
 from scipy.optimize import least_squares
 from scipy.signal import find_peaks
 
+# Most arc lines converge in about 55 model evaluations, and none of the lines kept in the 2015-2026 tests needed more
+# than 1178 (the broad LR blue lines up to 830). Fits on windows without a real line otherwise run on for up to 24,000
+# evaluations and are rejected anyway, so a fit that reaches this limit counts as rejected.
+MAX_LINE_FIT_EVALS = 2000
+
 class WaveCalAlg:
     """
     Provide wavelength-calibration utilities for HRS arc, LFC, and related calibrations.
@@ -282,34 +287,36 @@ class WaveCalAlg:
                 raise ValueError("No valid lines to fit.")
 
             A = self.design_matrix(x, m)
-            y = wave * m
-
-            a0, *_ = np.linalg.lstsq(A, y, rcond=None)
-            p0 = np.concatenate([a0, [0.0]])
 
             if sig is not None:
-                # local dispersion (A/px) from the linear solution -> sigma in wavelength
-                disp = np.abs(self.model(p0, x + 0.5, m) - self.model(p0, x - 0.5, m))
-                sig = np.where(np.isfinite(sig) & (sig > 0), sig, np.nanmedian(sig[np.isfinite(sig) & (sig > 0)]) if np.any(np.isfinite(sig) & (sig > 0)) else 1.0)
+                # The model is linear in the coefficients (wave = A @ a / m), and dv_inst only rescales the polynomial, so
+                # dv_inst stays 0 and the weighted problem is solved exactly. The iterative solver used before stopped on its
+                # tolerance in the weakly constrained directions, so its answer moved with tiny input changes and with the
+                # number of BLAS threads.
+                Am = A / m[:, None]
+                a0, *_ = np.linalg.lstsq(Am, wave, rcond=None)
+                # local dispersion (A/px) from the unweighted solution -> sigma in wavelength
+                disp = np.abs((self.design_matrix(x + 0.5, m) - self.design_matrix(x - 0.5, m)) @ a0 / m)
+                ok = np.isfinite(sig) & (sig > 0)
+                sig = np.where(ok, sig, np.nanmedian(sig[ok]) if np.any(ok) else 1.0)
                 floor_w = wave * (self.sigma_floor_ms / 1000.0) / self.C_KMS
                 sig_w = np.sqrt((sig * disp * self.err_scale) ** 2 + floor_w ** 2)
-                def residuals(p):
-                    return (self.model(p, x, m) - wave) / sig_w
-
-                res = least_squares(residuals, p0, loss="linear", max_nfev=20000)
+                a, *_ = np.linalg.lstsq(Am / sig_w[:, None], wave / sig_w, rcond=None)
                 raw_w = np.maximum(sig * disp, 1e-9)
-                r0 = (self.model(res.x, x, m) - wave) / raw_w
+                r0 = (Am @ a - wave) / raw_w
                 scale_now = 1.4826 * np.median(np.abs(r0 - np.median(r0)))
                 if np.isfinite(scale_now) and scale_now > 0:
                     self.err_scale = float(np.clip(scale_now, 1.0, 10.0))
+                params = np.concatenate([a, [0.0]])
             else:
                 sig_w = None
+                a0, *_ = np.linalg.lstsq(A, wave * m, rcond=None)
                 def residuals(p):
                     return self.model(p, x, m) - wave
-                res = least_squares(residuals, p0, loss="soft_l1", f_scale=0.01, max_nfev=20000)
+                params = least_squares(residuals, np.concatenate([a0, [0.0]]), loss="soft_l1", f_scale=0.01, max_nfev=20000).x
 
-            self.dv_inst = res.x[-1]
-            self.coeff = res.x[:-1]
+            self.dv_inst = params[-1]
+            self.coeff = params[:-1]
 
             resid = self.predict(x, m) - wave
             resid_ms = (resid / wave) * self.C_KMS * 1000.0
@@ -916,7 +923,7 @@ class WaveCalAlg:
         )
 
         plt.tight_layout()
-        plt.savefig(str(diag_plot+fibre),dpi=600)
+        plt.savefig(str(diag_plot+fibre),dpi=300)
         plt.close()
         return order_rms, global_rms
 
@@ -1254,7 +1261,7 @@ class WaveCalAlg:
                     plt.tight_layout()
                     plt.savefig(
                         '{}/all_wls_{}.png'.format(self.save_diagnostics_dir,self.fibre),
-                        dpi=500
+                        dpi=300
                     )
                     plt.close()
 
@@ -1306,7 +1313,7 @@ class WaveCalAlg:
             im.set_clim(0, 20000)
             plt.xlabel('Pixel')
             plt.ylabel('Order Number')
-            plt.savefig('{}/extracted_spectra_{}.png'.format(plt_path,self.fibre), dpi=600)
+            plt.savefig('{}/extracted_spectra_{}.png'.format(plt_path,self.fibre), dpi=300)
             plt.close()
 
         # Define variables to be used later
@@ -1333,7 +1340,7 @@ class WaveCalAlg:
                 plt.ylabel('Flux', fontsize=28)
                 plt.yscale('symlog')
                 plt.tick_params(axis='both', direction='inout', length=6, width=3, colors='k', labelsize=24)
-                plt.savefig('{}/order_spectrum_{}.png'.format(order_plt_path,self.fibre), dpi=500)
+                plt.savefig('{}/order_spectrum_{}.png'.format(order_plt_path,self.fibre), dpi=300)
                 plt.close()
             else:
                 order_plt_path = None
@@ -1519,7 +1526,7 @@ class WaveCalAlg:
                     ax[1].set_ylabel('[Pixels]')
                     ax[1].set_xlabel('Pixel')
                     plt.tight_layout()
-                    plt.savefig('{}/precise_vs_rough_{}.png'.format(order_plt_path,self.fibre), dpi=500)
+                    plt.savefig('{}/precise_vs_rough_{}.png'.format(order_plt_path,self.fibre), dpi=300)
                     plt.close()
 
                 # compute various RV precision values for order
@@ -1685,7 +1692,7 @@ class WaveCalAlg:
                         ax.plot(xs, gaussian_fit, alpha=0.5, color='red')
 
             plt.tight_layout()
-            plt.savefig('{}/spectrum_and_gaussian_fits_{}.png'.format(savefig,self.fibre), dpi=500)
+            plt.savefig('{}/spectrum_and_gaussian_fits_{}.png'.format(savefig,self.fibre), dpi=300)
             plt.close()
 
         return linelist, coefs, lines_dict
@@ -1715,7 +1722,11 @@ class WaveCalAlg:
             p0 = [y[i], x[i], 1.5, np.min(y)]
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            popt, pcov = curve_fit(self.integrate_gaussian, x, y, p0=p0, maxfev=1000000)
+            try:
+                popt, pcov = curve_fit(self.integrate_gaussian, x, y, p0=p0, maxfev=MAX_LINE_FIT_EVALS)
+            except RuntimeError:            # no convergence within MAX_LINE_FIT_EVALS: a rejected line
+                line_dict['quality'] = 'no_convergence'
+                return None, line_dict
             pcov[np.isinf(pcov)] = 0 # convert inf to zero
             pcov[np.isnan(pcov)] = 0 # convert nan to zero
             mu_err = float(np.sqrt(abs(pcov[1, 1]))) if pcov[1, 1] > 0 else np.nan
@@ -1933,7 +1944,7 @@ class WaveCalAlg:
                 ax2.set_ylim(ax1.get_ylim())
                 ax1_ticks = ax1.get_yticks()
                 ax2.set_yticklabels([str(round(tick / approx_dispersion, 2)) for tick in ax1_ticks])
-                plt.savefig('{}/interp_vs_our_wls_{}.png'.format(plot_path,self.fibre), dpi=500)
+                plt.savefig('{}/interp_vs_our_wls_{}.png'.format(plot_path,self.fibre), dpi=300)
                 plt.close()
         else:
             raise ValueError('Only set up to perform Legendre fits currently! Please set fit_type to "Legendre"')
@@ -1993,7 +2004,7 @@ class WaveCalAlg:
             ax[1].plot(rel_residual)
             ax[1].set_xlabel('Pixel')
             ax[1].set_ylabel('Relative Error [m/s]')
-            plt.savefig('{}/rv_precision_{}.png'.format(plot_path,self.fibre), dpi=500)
+            plt.savefig('{}/rv_precision_{}.png'.format(plot_path,self.fibre), dpi=300)
             plt.close()
 
         return rel_precision_cm_s, abs_precision_cm_s
@@ -2072,7 +2083,7 @@ class WaveCalAlg:
             plt.ylabel('Flux', fontsize=28)
             plt.yscale('symlog')
             plt.tick_params(axis='both', direction='inout', length=6, width=3, colors='k', labelsize=24)
-            plt.savefig('{}/detected_peaks.png'.format(plot_path), dpi=250)
+            plt.savefig('{}/detected_peaks.png'.format(plot_path), dpi=300)
             plt.close()
 
             n_zoom_sections = 5
@@ -2094,7 +2105,7 @@ class WaveCalAlg:
                     ax.set_xlabel('Pixel', fontsize=14)
 
             plt.tight_layout()
-            plt.savefig('{}/detected_peaks_zoom.png'.format(plot_path),dpi=250)
+            plt.savefig('{}/detected_peaks_zoom.png'.format(plot_path),dpi=300)
             plt.close()
                   
         return fitted_peak_pixels, detected_peak_pixels, detected_peak_heights, gauss_coeffs, lines_dict

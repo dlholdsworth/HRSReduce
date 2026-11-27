@@ -277,6 +277,15 @@ class WavelengthCalibration():
                         self.logger.info("Overall rms (all orders L): {}".format(absolute_precision_L))
                         
                         
+                    # An arc made again while its RECT is still current keeps the solution of the earlier run. Readers
+                    # take the first WAVE_U, so the old extensions are removed rather than left in front of the new ones.
+                    old_wave = [n for n in ("WAVE_U", "WAVE_U_PRE", "WAVE_L", "WAVE_L_PRE") if n in hdul]
+                    for name in old_wave:
+                        while name in hdul:
+                            del hdul[name]
+                    if old_wave:
+                        self.logger.info('Wavelength solution of an earlier run replaced: {}'.format(', '.join(old_wave)))
+
                     #Save the wavelength solution to a new fits extension
                     Ext_wave_U = fits.ImageHDU(data=wl_soln_U, name="WAVE_U")
                     Ext_wave_U.header["WAVE_RMS"] = ((absolute_precision_U),"Overall rms (all orders)")

@@ -3,11 +3,20 @@ Order rectification in ONE resampling.
 
 This maps every output pixel straight back to the raw frame:
 
-    y_src(x, dy) = y_trace(x) + dy
     x_src(x, dy) = x + dy * tilt(x) + dy**2 * shear(x)
+    y_src(x, dy) = y_trace(x_src) + dy
 
 with dy the row offset from the order centre, and interpolates the raw frame
-ONCE at that position (bilinear by default, Lanczos optional).  When no tilt
+ONCE at that position (bilinear by default, Lanczos optional).  With a tilt the
+trace is taken at the source column, so consecutive output rows of one column
+are h = 1 + y_trace' * tilt apart in the raw frame, not exactly 1.  An interpolating 
+kernel sampled at such a step does not conserve the
+column sum: Lanczos-2, renormalised per output pixel, leaves a ripple of up to
+0.8 % peak to peak that follows the sub-pixel phase of the trace, in flats and
+science alike.  The "<kernel>_overlap" kernels avoid it: the kernel along x, and
+across the slit the exact interval overlap of each output row's source interval
+[y_src - h/2, y_src + h/2], so the rows tile the column and its sum is the flux
+between the first and last edge.  When no tilt
 is given the result is a plain vertical rectification (x untouched, y shifted
 by the trace), which is what the slit-tilt measurement should be run on.
 When a tilt solution is given (the *_Curvature.npz written by
@@ -28,7 +37,9 @@ Constructor:
     tilt_file : *_Curvature.npz from slit_correction (tilt[n_orderlet,
                 n_col], shear[...]); None -> vertical rectification only.
     kernel    : "linear" (bilinear, no overshoot) or "lanczos2" / "lanczos3"
-                (sharper, small ringing beside bright lines).
+                (sharper, small ringing beside bright lines), or one of these
+                with "_overlap" ("lanczos2_overlap", the pipeline default): the
+                kernel along x, flux-conserving interval overlap across the slit.
     overwrite : replace an existing RECT/STRAIGHT instead of returning early
                 (needed to re-rectify the arc once its tilt is known).
 
@@ -94,6 +105,22 @@ def _kernel_weights(frac: np.ndarray, kernel: str):
     raise ValueError(f"unknown kernel {kernel!r}")
 
 
+def _overlap_weights(y_src: np.ndarray):
+    """Interval-overlap weights across the slit for the "<kernel>_overlap" kernels.
+
+    Output row j of a column (axis 0 of ``y_src``) takes the flux in [y_src - h/2, y_src + h/2] of the source column,
+    h = |d y_src / d row| the local step between output rows, with source pixels centred on integer rows.  The
+    intervals of consecutive rows touch, so every source pixel gives exactly its full value to the rows of the
+    column and the column sum is independent of the trace's sub-pixel phase.  The weights of one output pixel sum
+    to h.  Returns (nearest source row, offsets, weights)."""
+    h = np.abs(np.gradient(y_src, axis=0)) if y_src.shape[0] > 1 else np.ones_like(y_src)
+    c = np.floor(y_src + 0.5)
+    lo, hi = y_src - h / 2.0, y_src + h / 2.0
+    offsets = [-1, 0, 1]                              # enough for h < 2
+    weights = [np.clip(np.minimum(hi, c + k + 0.5) - np.maximum(lo, c + k - 0.5), 0.0, None) for k in offsets]
+    return c.astype(int), offsets, weights
+
+
 def resample_strip(data: np.ndarray, var: np.ndarray | None, mask: np.ndarray,
                    x_src: np.ndarray, y_src: np.ndarray, kernel: str = "linear"):
     """Sample ``data`` at the (non-integer) positions (x_src, y_src) with a separable kernel.
@@ -104,12 +131,23 @@ def resample_strip(data: np.ndarray, var: np.ndarray | None, mask: np.ndarray,
     estimates every sum over pixels, which is what the extraction forms.  With the weights summing
     to one per output pixel the propagated noise power equals the input's, so extracted variances
     are right; the small negative Lanczos lobes are harmless on the smooth variance maps and the
-    result is clipped at zero by the caller.  All arrays have the shape of x_src/y_src on output."""
+    result is clipped at zero by the caller.  All arrays have the shape of x_src/y_src on output.
+
+    "<kernel>_overlap": ``kernel`` along x and the interval overlap of _overlap_weights across the slit (rows on
+    axis 0 of y_src).  Its weights per output pixel sum to the row step h, and every source pixel's weights along
+    the column sum to one, so the propagated variance of a column sum is again exactly the input's."""
     ny, nx = data.shape
-    fx = np.floor(x_src); fy = np.floor(y_src)
-    ox, wx = _kernel_weights(x_src - fx, kernel)
-    oy, wy = _kernel_weights(y_src - fy, kernel)
-    ix0 = fx.astype(int); iy0 = fy.astype(int)
+    overlap = kernel.endswith("_overlap")
+    fx = np.floor(x_src)
+    ox, wx = _kernel_weights(x_src - fx, kernel[:-len("_overlap")] if overlap else kernel)
+    ix0 = fx.astype(int)
+    if overlap:
+        iy0, oy, wy = _overlap_weights(y_src)
+        expect = np.sum(wy, axis=0)                 # h per output pixel (the x weights sum to one)
+    else:
+        fy = np.floor(y_src)
+        oy, wy = _kernel_weights(y_src - fy, kernel)
+        iy0 = fy.astype(int); expect = 1.0
     out = np.zeros(x_src.shape); outv = np.zeros(x_src.shape) if var is not None else None
     outm = np.zeros(x_src.shape, dtype=bool); cover = np.zeros(x_src.shape)
     for ky, wyk in zip(oy, wy):
@@ -124,7 +162,7 @@ def resample_strip(data: np.ndarray, var: np.ndarray | None, mask: np.ndarray,
             outm |= m & (np.abs(w) > 1e-9)
             cover += w
     # pixels whose stencil fell partly outside the detector
-    outm |= np.abs(cover - 1.0) > 1e-6
+    outm |= np.abs(cover - expect) > 1e-6
     return out, outv, outm
 
 
@@ -253,11 +291,12 @@ class OrderRectification:
             h = hdul["RECT"].header
             tilt = os.path.basename(self.tilt_file) if self.tilt_file else "none"
             same = (is_current(h, 'rect') and str(h.get("RECTTILT", "")).strip() == tilt
-                    and str(h.get("RECTTRC", "")).strip() == os.path.basename(str(self.order_trace_file)))
+                    and str(h.get("RECTTRC", "")).strip() == os.path.basename(str(self.order_trace_file))
+                    and str(h.get("RECTKERN", "")).strip() == self.kernel)
         if not same:
-            # made by an older recipe, or with another tilt or trace (e.g. a flat borrowed from another night)
-            self.logger.info("OrderRectification: RECT of %s was made by an older recipe or with another tilt or trace; "
-                             "made again", os.path.basename(self.input_spectrum))
+            # made by an older recipe, or with another tilt, trace or kernel (e.g. a flat borrowed from another night)
+            self.logger.info("OrderRectification: RECT of %s was made by an older recipe or with another tilt, trace or "
+                             "kernel; made again", os.path.basename(self.input_spectrum))
         return same
 
 

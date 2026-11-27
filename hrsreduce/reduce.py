@@ -74,7 +74,8 @@ from hrsreduce.order_trace.order_trace import OrderTrace
 from hrsreduce.extraction.order_rectification import OrderRectification
 from hrsreduce.extraction.slit_correction import SlitCorrection
    
-RECT_KERNEL = 'lanczos2'   # Interpolation kernel of the one-pass rectification: 'linear' (safe) or 'lanczos2'
+RECT_KERNEL = 'lanczos2_overlap'   # one-pass rectification: Lanczos-2 along x, flux-conserving interval overlap across
+                                   # the slit 
 
 # Spectral extraction
 from hrsreduce.extraction.extraction import SpectralExtraction, frame_mid_jd
