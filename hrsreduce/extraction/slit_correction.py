@@ -27,7 +27,8 @@ Slit-tilt and curvature correction for rectified spectral orders.
 New constructor keywords (all optional, defaults reproduce the improved
 behaviour): ``fit_mode`` ("2D" | "1D"), ``curv_degree`` (1 | 2),
 ``saturation`` (counts, in the units of the frame), ``snr_min``,
-``validate_tol``.
+``validate_tol``, ``tilt_lines`` ("ThAr" | "LFC": the kind of frame the tilt
+is measured on, see ``SlitCorrection.LINE_SEP``).
 
 This module defines the ``SlitCorrection`` class, which measures the geometric
 curvature of spectral lines within each order and applies a row-by-row
@@ -221,9 +222,18 @@ class SlitCorrection():
 
     CURVATURE_VERSION = 6        # 6: 1.3.7 (top orderlet pair spans the columns where its centre is on the chip)
 
+    # The kind of lines the tilt is measured on (constructor keyword tilt_lines):
+    #   'ThAr'  an arc: lines at least 15 px apart, noise and backgrounds taken next to each line (as up to 1.3.10).
+    #   'LFC'   a comb: the lines are 7-11 px apart in the red arm and fill the profile, so every line is kept (4 px),
+    #           the noise is taken from the pixels below the baseline, and each line's windows end in the valleys either
+    #           side of it. A fibre whose comb lines do not cover its orders gets no surface of its own.
+    LINE_SEP = {'ThAr': 15.0, 'LFC': 4.0}
+    DENSE_MIN_LINES = 30         # comb: an orderlet counts as covered with at least this many tilt measurements
+    DENSE_MIN_COVER = 0.8        # comb: fraction of a fibre's orderlets that must be covered for it to get a surface
+
     def __init__(self, sci_frame, ext_name,order_file,arm,mode,base_dir,yyyymmdd,plot=False,super_arc=None,
                  fit_mode="2D", curv_degree=1, saturation=None, snr_min=8.0, validate_tol=0.015, fit_degree=2,
-                 validate=None):
+                 validate=None, tilt_lines='ThAr'):
         
         self.sci_frame = sci_frame
         self.ext_name = ext_name
@@ -238,6 +248,11 @@ class SlitCorrection():
         self.validate_tol = validate_tol  # residual tilt (px/px) above which a warning is logged
         self.fit_degree = fit_degree      # degree of the per-fibre tilt surface in (x, y): 1 = plane, 2 = quadratic
         self.validate = validate          # re-measure the tilt after correction: True/False, or None = only on arc/comb frames
+        if tilt_lines not in self.LINE_SEP:
+            raise ValueError("tilt_lines must be one of %s" % sorted(self.LINE_SEP))
+        self.tilt_lines = tilt_lines      # 'ThAr' or 'LFC': see LINE_SEP
+        self.dense = tilt_lines == 'LFC'
+        self.line_sep = self.LINE_SEP[tilt_lines]
         self.mode = mode
         self.base_dir = base_dir
         self.logger = logger
@@ -523,10 +538,28 @@ class SlitCorrection():
         return max(7, int(round(1.8 * f))), max(4, int(round(1.3 * f))), max(1, int(round(0.4 * f)))
 
     @staticmethod
-    def _centroid_rows(band, pred, w_half, pad, row_noise, dy):
+    def _noise_below(v, block=256):
+        """Noise of a profile from the pixels below its baseline only (``v``: profile minus its running 20th
+        percentile).  A comb fills the profile with lines, so the scatter of the whole profile measures the lines; the
+        pixels below the baseline lie between them.  Their median depth is 0.44 sigma for pure Gaussian noise and 0.6
+        sigma when half the pixels hold lines; 0.5 is used.  One value per ``block`` px, interpolated between blocks."""
+        v = np.asarray(v, float); n = v.size
+        centres, vals = [], []
+        for a in range(0, n, block):
+            seg = v[a:a + block]; neg = -seg[seg < 0]
+            if neg.size >= 8:
+                centres.append(a + 0.5 * seg.size); vals.append(np.median(neg) / 0.5)
+        if not vals:
+            return np.full(n, 1.4826 * np.median(np.abs(v - np.median(v))) + 1e-12)
+        return np.interp(np.arange(n), centres, vals) + 1e-12
+
+    @staticmethod
+    def _centroid_rows(band, pred, w_half, pad, row_noise, dy, valley=False):
         """Background-subtracted centroid of each band row in a window of half width
         ``w_half`` around the predicted position ``pred[j]``; the background is the mean of two
-        3-px medians taken ``pad`` px outside the window.  Returns an (n, 2) array of (dy, x)."""
+        3-px medians taken ``pad`` px outside the window, or with ``valley`` (dense lines, where those
+        samples would sit on the neighbouring lines) the mean of the two lowest pixels of the window.
+        Returns an (n, 2) array of (dy, x)."""
         nrow, ncol = band.shape
         cen = []
         for j in range(nrow):
@@ -536,7 +569,10 @@ class SlitCorrection():
             row = band[j, lo:hi]
             if not np.all(np.isfinite(row)):
                 continue
-            bg = 0.5 * (np.nanmedian(band[j, lo - pad - 3:lo - pad]) + np.nanmedian(band[j, hi + pad:hi + pad + 3]))
+            if valley:
+                bg = float(np.mean(np.partition(row, 1)[:2]))
+            else:
+                bg = 0.5 * (np.nanmedian(band[j, lo - pad - 3:lo - pad]) + np.nanmedian(band[j, hi + pad:hi + pad + 3]))
             w = row - bg
             noise = row_noise[j] if (row_noise is not None and j < len(row_noise)) else 1.4826 * np.median(np.abs(row - np.median(row))) + 1e-12
             if not np.isfinite(bg) or w.max() < 4 * noise or w.sum() <= 0:
@@ -545,7 +581,7 @@ class SlitCorrection():
             cen.append((dy[j], np.sum(w * np.arange(lo, hi, dtype=float)) / w.sum()))
         return np.array(cen).reshape(-1, 2)
 
-    def determine_curvature_single_line(self,original, peak, ycen, ycen_int, xwd, row_noise=None, fwhm=None):
+    def determine_curvature_single_line(self,original, peak, ycen, ycen_int, xwd, row_noise=None, fwhm=None, gap=None):
         """
         Tilt of a single line from per-row centroids, three passes.
 
@@ -559,6 +595,10 @@ class SlitCorrection():
         profile): see ``_window_sizes``.  dy is the row offset from the
         order centre; the linear coefficient is the tilt and the quadratic
         one the shear, in the convention of ``correct_for_curvature``.
+        ``gap`` (dense lines only, i.e. a comb): the distance in px to the
+        nearest neighbouring line.  The windows are then cut to end in the
+        valleys either side of the line, and the background of each row is
+        taken there (``_centroid_rows`` with ``valley``).
         Raises RuntimeError when too few rows are usable or the fit is poor.
         """
         _, ncol = original.shape
@@ -569,13 +609,17 @@ class SlitCorrection():
         half, half_fine, pad = self._window_sizes(fwhm)
         if self.curv_degree != 1:
             half += 1
+        valley = gap is not None
+        if valley:
+            lim = max(2, int((gap - 1) // 2))            # half the distance to the neighbouring line
+            half, half_fine = min(half, lim), min(half_fine, lim)
         f = 3.0 if fwhm is None or not np.isfinite(fwhm) else float(fwhm)
         max_resid = max(0.6, 0.15 * f)                   # centroid scatter allowed about the fit (px)
         pred = np.full(nrow, float(peak))
         coef = None
         for it in range(3):
             w_half = half if it == 0 else half_fine
-            cen = self._centroid_rows(band, pred, w_half, pad, row_noise, dy)
+            cen = self._centroid_rows(band, pred, w_half, pad, row_noise, dy, valley=valley)
             if len(cen) < max(6, int(0.35 * nrow)):
                 raise RuntimeError("too few usable rows")
             coef = np.polyfit(cen[:, 0], cen[:, 1], self.curv_degree)
@@ -614,10 +658,7 @@ class SlitCorrection():
         bright lines are the ones that pin the tilt.
         """
         peak_width = 2.
-        if self.sarm == "R" and self.mode == "HS":
-            window_width = 4.
-        else:
-            window_width = 15.
+        window_width = self.line_sep      # minimum separation of the lines: 15 px on an arc, 4 px on a comb (LINE_SEP)
         prom = pk_height if noise is None else np.maximum(pk_height, 3.0 * np.nanmedian(noise))   # arrays: per-column threshold
         peaks, _ = signal.find_peaks(
             vec, height=pk_height, width=peak_width, distance=window_width, prominence=prom
@@ -668,11 +709,20 @@ class SlitCorrection():
             dev = np.abs(vec_sub - median_filter(vec_sub, size=201, mode="nearest"))
             noise = 1.4826 * median_filter(dev, size=201, mode="nearest") + 1e-9 * max(np.nanmax(vec), 1.0)
             row_noise = np.array([1.4826 * np.nanmedian(np.abs(band[r] - median_filter(band[r], size=101, mode="nearest"))) for r in range(band.shape[0])]) + 1e-12
+            if self.dense:
+                # a comb: the scatter of the profile is the lines themselves, so both noises come from the pixels
+                # between the lines (_noise_below)
+                noise = self._noise_below(vec_sub)
+                row_noise = np.array([float(np.median(self._noise_below(band[r] - percentile_filter(band[r], 20, size=101, mode="nearest"))))
+                                      for r in range(band.shape[0])])
             sat_mask = (band >= self.saturation).any(axis=0)
             pk_height = self.snr_min * noise
             vec_sub, peaks = self.find_peaks(vec_sub, cr, pk_height, noise=noise, sat_mask=sat_mask)
             npeaks = len(peaks)
             fwhm = self._line_fwhm(vec_sub, peaks - cr[0])
+            gaps = None
+            if self.dense and npeaks > 1:
+                d = np.diff(peaks); gaps = np.minimum(np.r_[d[0], d], np.r_[d, d[-1]])     # distance to the nearest neighbouring line
             
             # Determine curvature for each line seperately
             tilt = np.zeros(npeaks)
@@ -683,7 +733,8 @@ class SlitCorrection():
             ):
                 try:
                     tilt[ipeak], shear[ipeak] = self.determine_curvature_single_line(
-                        original, peak, ycen, ycen_int, xwd, row_noise=row_noise, fwhm=fwhm
+                        original, peak, ycen, ycen_int, xwd, row_noise=row_noise, fwhm=fwhm,
+                        gap=None if gaps is None else gaps[ipeak]
                     )
                 except (RuntimeError, ValueError, np.linalg.LinAlgError, IndexError):  # pragma: no cover
                     mask[ipeak] = False
@@ -837,7 +888,7 @@ class SlitCorrection():
             src, src_name = self._curvature_source()
             if not self._saturation_given:
                 self.saturation = 0.9 * float(np.nanmax(src))
-            if str(fits.getheader(self.super_arc if src is not self.flux else self.sci_frame).get('OBSTYPE', '')).strip().lower() != 'arc':
+            if not self.dense and str(fits.getheader(self.super_arc if src is not self.flux else self.sci_frame).get('OBSTYPE', '')).strip().lower() != 'arc':
                 self.logger.warning("SlitCorrection -- curvature source %s is not an arc frame (OBSTYPE); the measurement may fail" % src_name)
         
             n_ord = len(self.order_trace_data)
@@ -882,6 +933,18 @@ class SlitCorrection():
                     
             ycen_rows = [float(self.order_trace_data['Coeff0'][i]) for i in range(n_ord)]
             coef = self.fit(peaks, tilt, shear, n_ord, ycen_rows=ycen_rows)
+            if self.dense and coef.get("mode") == "2D":
+                # a comb that reaches only some orders of a fibre (the blue arm, a weakly lit reference fibre) would
+                # give a surface extrapolated over the rest: that fibre then takes the other fibre's surface (eval), and
+                # with no fibre covered nothing is saved, so the caller can turn to the ThAr arc
+                lab = np.array(self.fibre_labels); n_lines = np.array([len(p) for p in peaks])
+                for fib in list(coef["surfaces"]):
+                    cover = float(np.mean(n_lines[lab == fib] >= self.DENSE_MIN_LINES))
+                    if cover < self.DENSE_MIN_COVER:
+                        self.logger.warning("SlitCorrection -- fibre %s: the comb gives %d or more lines in only %.0f %% of the orders "
+                                            "(%.0f %% needed); no tilt surface for this fibre from the comb"
+                                            % (fib, self.DENSE_MIN_LINES, 100 * cover, 100 * self.DENSE_MIN_COVER))
+                        del coef["surfaces"][fib]
 
             iorder,ipeaks = np.indices(extracted.shape)
             
@@ -896,7 +959,8 @@ class SlitCorrection():
                 self.plot_comparison(src, tilt, shear, peaks,extraction_width,n_ord,column_range,savefile)
                 
             np.savez(curve_file, tilt=tilt, shear=shear, version=self.CURVATURE_VERSION, ycen_rows=ycen_now,
-                     fibre_labels=np.array(self.fibre_labels), fit_mode=self.fit_mode, fit_degree=self.fit_degree, curv_degree=self.curv_degree)
+                     fibre_labels=np.array(self.fibre_labels), fit_mode=self.fit_mode, fit_degree=self.fit_degree, curv_degree=self.curv_degree,
+                     tilt_lines=self.tilt_lines)
         else:
             self.logger.info("SlitCorrection -- Using predetermined correction from "+tiltfile[0])
             previous_data = np.load(tiltfile[0],allow_pickle=True)

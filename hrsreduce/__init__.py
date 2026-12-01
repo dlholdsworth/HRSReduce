@@ -4,7 +4,7 @@ from ._version import get_versions
 
 __version__ = get_versions()["version"]
 
-__version__ = "1.3.10 2026-12-01"
+__version__ = "1.3.11 2026-12-01"
 del get_versions
 
 # add logger to console

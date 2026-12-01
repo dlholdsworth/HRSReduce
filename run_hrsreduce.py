@@ -18,7 +18,7 @@ if __name__ == '__main__':
     parser.add_argument('-d', '--date', nargs='+',
                         help="Date for which to reduce data, can be many strings of CCYYMMDD, e.g., 20240101 20240102 [no comma or quotes]")
     parser.add_argument('-m','--modes', nargs='+',default ='ALL',
-                        help="A list of strings with the instrument modes to reduce. Default = 'ALL', options HR MR LR or combinations thereof [no comma or quotes].")
+                        help="A list of strings with the instrument modes to reduce. Default = 'ALL', options HR MR LR HS or combinations thereof [no comma or quotes].")
     parser.add_argument('-l','--location', type=str, default='work',
                         help="Location of the data to reduce. Default = 'work', can be 'archive'")
     parser.add_argument('-c','--clean', type=str, default=True,
@@ -27,6 +27,8 @@ if __name__ == '__main__':
                         help="Toggle True/False to run the reductions on just RV standard stars. Default False")
     parser.add_argument('-pid','--propid', type=str, default=None,
                         help="Provide a PROPID to reduce just those data. Default None")
+    parser.add_argument('-t','--tilt', type=str, default='arc', choices=['arc','lfc'],
+                        help="Frame the slit tilt is measured on. Default 'arc' (the night's first ThAr arc); 'lfc' uses a comb frame of the night where one is usable, otherwise the arc")
                         
     args = parser.parse_args()
     
@@ -36,10 +38,11 @@ if __name__ == '__main__':
     cln = args.clean
     rv = args.rvst
     propid = args.propid
+    tilt = args.tilt
     arms = ['Blue','Red']
     
     if modes == 'ALL':
-        modes = ["HR","MR","LR"]
+        modes = ["HR","MR","LR","HS"]
         
     for night in nights:
         for mode in modes:
@@ -52,7 +55,8 @@ if __name__ == '__main__':
                 clean=cln,
                 cal_rvst=rv,
                 plot=False,
-                propid=propid
+                propid=propid,
+                tilt_source=tilt
             )
             #Run the code for RED data
             exit_code = hrsreduce.reduce.main(
@@ -63,5 +67,6 @@ if __name__ == '__main__':
                 clean=cln,
                 cal_rvst=rv,
                 plot=False,
-                propid=propid
+                propid=propid,
+                tilt_source=tilt
             )

@@ -76,6 +76,8 @@ from hrsreduce.extraction.slit_correction import SlitCorrection
    
 RECT_KERNEL = 'lanczos2_overlap'   # one-pass rectification: Lanczos-2 along x, flux-conserving interval overlap across
                                    # the slit 
+MAX_LFC_TILT_TRIES = 3             # tilt_source='lfc': comb frames tried in turn before the arc is used (a comb frame
+                                   # can be dark)
 
 # Spectral extraction
 from hrsreduce.extraction.extraction import SpectralExtraction, frame_mid_jd
@@ -128,6 +130,7 @@ def main(
     clean=False,
     cal_rvst=False,
     propid=None,
+    tilt_source='arc',
     ):
     
     """
@@ -159,6 +162,9 @@ def main(
         reduce just the RV standard star for the other given inputs.
     propid : str
         reduce just the PROPID data for the other given inputs.
+    tilt_source : str
+        frame the slit tilt is measured on: 'arc' (default), the night's first ThAr arc; 'lfc', a comb frame of the
+        night where one covers the orders of at least one fibre, otherwise the arc.
     """
 
     # Log the package version at the start of execution.
@@ -445,46 +451,51 @@ def main(
         FlatBackground(master_flat, order_file, arm_colour, m).run()
         
         super_arc = files['arc'][0]
-        logger.info(f"Using the first arc of the night as tilt source: {super_arc}")
         tilt_file = None
-        
-        if m == "HS" and arm[0] == 'R':
-            # Fully process the Super LFC frame
-            super_lfc = "/Users/daniel/Desktop/SALT_HRS_DATA/Red/2026/Super_LFCs/HS_Super_LFC_R20260622.fits"
-            logger.info(f"Processing Super LFC file: {super_lfc}")
-            order_file_rect = OrderRectification(super_lfc, master_flat, order_file, arm_colour, m, base_dir, super_arc=super_lfc).perform()
-            SlitCorrection(super_lfc, header_ext, order_file_rect, arm[0], m, base_dir, yyyymmdd, plot=plot, super_arc=super_lfc).correct()
-            VarExts(super_lfc, master_bias, master_flat).run()
 
-            # Fully process the first arc (HS keeps the two-pass straightening: the comb
-            # frame is the hard-wired tilt source and the per-line measurement does not
-            # apply to it).
-            logger.info(f"Processing arc file: {super_arc}")
-            order_file_rect = OrderRectification(super_arc, master_flat, order_file, arm_colour, m, base_dir, super_arc=super_arc).perform()
-            SlitCorrection(super_arc, header_ext, order_file_rect, arm[0], m, base_dir, yyyymmdd, plot=plot, super_arc=super_lfc).correct()
-            VarExts(super_arc, master_bias, master_flat).run()
-            super_lfc = super_arc
-        else:
-            logger.info(f"Processing arc file: {super_arc}")
+        # Tilt source. By default the night's first arc, in every mode and both arms (in HS the first 'Reference Fibre'
+        # ThAr arc, which lights both fibres). With tilt_source='lfc' the night's comb frames are tried first: a comb has
+        # several times as many lines and reaches the far red. A comb frame is used only when its lines cover the orders
+        # of at least one fibre (SlitCorrection, tilt_lines='LFC'), which at present rules out the blue arm; otherwise the
+        # arc is used. Which frames count as comb frames is decided in SortFiles alone.
+        tilt_frame = None
+        if tilt_source == 'lfc':
+            for cand in files['lfc'][:MAX_LFC_TILT_TRIES]:
+                logger.info(f"Trying comb frame as tilt source: {cand}")
+                VarExts(cand, master_bias, master_flat).run()
+                rect_cand = OrderRectification(cand, master_flat, order_file, arm_colour, m, base_dir, super_arc=cand).perform()
+                SlitCorrection(cand, header_ext, rect_cand, arm[0], m, base_dir, yyyymmdd, plot=plot, super_arc=cand, tilt_lines='LFC').correct()
+                if _osp.isfile(_osp.splitext(cand)[0] + '_Curvature.npz'):
+                    tilt_frame, order_file_rect = cand, rect_cand
+                    logger.info(f"Using comb frame as tilt source: {cand}")
+                    break
+                logger.warning(f"No tilt solution from comb frame {cand}")
+            if tilt_frame is None:
+                logger.warning(f"No comb frame gives a tilt solution for {arm_colour} {m} {yyyymmdd}; using the first arc")
+        elif tilt_source != 'arc':
+            logger.warning(f"tilt_source '{tilt_source}' not known; using the first arc")
+        if tilt_frame is None:
+            tilt_frame = super_arc
+            logger.info(f"Using the first arc of the night as tilt source: {super_arc}")
             VarExts(super_arc, master_bias, master_flat).run()
             order_file_rect = OrderRectification(super_arc, master_flat, order_file, arm_colour, m, base_dir, super_arc=super_arc).perform()
             SlitCorrection(super_arc, header_ext, order_file_rect, arm[0], m, base_dir, yyyymmdd, plot=plot, super_arc=super_arc).correct()
-            tilt_file = _osp.splitext(super_arc)[0] + '_Curvature.npz'
-            if _osp.isfile(tilt_file):
-                order_file_rect = OrderRectification(super_arc, master_flat, order_file, arm_colour, m, base_dir, super_arc=super_arc,
-                                                     tilt_file=tilt_file, kernel=RECT_KERNEL, overwrite=True).perform()
-            else:
-                logger.error(f"No tilt solution written for {super_arc}; continuing with the two-pass straightening")
-                tilt_file = None
-            super_lfc = super_arc
-            
+        tilt_file = _osp.splitext(tilt_frame)[0] + '_Curvature.npz'
+        if _osp.isfile(tilt_file):
+            order_file_rect = OrderRectification(tilt_frame, master_flat, order_file, arm_colour, m, base_dir, super_arc=tilt_frame,
+                                                 tilt_file=tilt_file, kernel=RECT_KERNEL, overwrite=True).perform()
+        else:
+            logger.error(f"No tilt solution written for {tilt_frame}; continuing with the two-pass straightening")
+            tilt_file = None
+        super_lfc = tilt_frame     # name kept for the calls below: the frame the straightening is taken from
+
         logger.info(f"Processing Master Flat file: {master_flat}")
         # Rectify and tilt-correct the master flat once, since this product
         # is reused later in the pipeline.
         _ = OrderRectification(master_flat, master_flat, order_file, arm_colour, m, base_dir, super_arc=super_lfc, tilt_file=tilt_file, kernel=RECT_KERNEL).perform()
         SlitCorrection(master_flat, 'RECT', order_file_rect, arm[0], m, base_dir, yyyymmdd, plot=False, super_arc=super_lfc).correct()
         
-        # Extract the Super Arc spectrum. (For arcs the 'optimal' extraction uses STRAIGHT/STRAIGHT, a flat of ones, as the
+        # Extract the spectrum of the tilt frame. (For arcs the 'optimal' extraction uses STRAIGHT/STRAIGHT, a flat of ones, as the
         # profile, so it is a uniform-weight sum; summing explicitly was tested in 1.3.7 and gave no better solutions.)
         SpectralExtraction(super_lfc, master_flat, super_lfc, order_file_rect, arm_colour, m, base_dir).extraction()
         

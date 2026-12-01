@@ -225,10 +225,13 @@ class OrderRectification:
         self.o_set = np.arange(self.order_trace_data.shape[0])
 
         self._tilt = self._shear = None
+        self._tilt_lines = "ThAr"                 # what the tilt was measured on; files written before the comb mode are ThAr
         if self.tilt_file:
             with np.load(self.tilt_file, allow_pickle=True) as tf:
                 self._tilt = np.asarray(tf["tilt"], dtype=float)
                 self._shear = np.asarray(tf["shear"], dtype=float) if "shear" in tf.files else np.zeros_like(self._tilt)
+                if "tilt_lines" in tf.files:
+                    self._tilt_lines = str(tf["tilt_lines"])
             if self._tilt.shape != (len(self.o_set), self._image_shape[1]):
                 raise ValueError(f"tilt solution {self.tilt_file} has shape {self._tilt.shape}, expected "
                                  f"({len(self.o_set)}, {self._image_shape[1]}): different order table?")
@@ -368,6 +371,9 @@ class OrderRectification:
             hdul.append(fits.ImageHDU(data=rect_mask, name="RECT_MASK"))
             for key, value, comment in self._bkg_cards:                      # science frames: how the scattered light was removed
                 hdul[0].header[key] = (value, comment)
+            if self.tilt_file:                                               # kept in the product, which drops the RECT extension
+                hdul[0].header["TILTFILE"] = (os.path.basename(self.tilt_file), "slit tilt solution used")
+                hdul[0].header["TILTLINE"] = (self._tilt_lines, "lines the tilt was measured on: ThAr or LFC")
             hdul.writeto(self.input_spectrum, overwrite=True)
 
         pd.DataFrame(rows).to_csv(order_output)

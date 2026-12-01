@@ -1103,16 +1103,24 @@ class OrderMerge():
             okb = np.isfinite(WK[o]) & np.isfinite(BK[o])
             if okb.sum() > 100:
                 BK_on[o] = np.interp(WS[o], WK[o][okb], BK[o][okb], left=np.nan, right=np.nan)
-        # star minus k x sky, k the fibre throughput ratio (scale from the frame's sky lines x the flat's fibre ratio)
-        r_flat = _flat_ratio(BS, BK_on)
-        k_sky, kinfo = fibre_ratio(FS, VS_, WS, FK_on, VK_on, r_flat, self.mode)
-        F_sub = FS - k_sky * FK_on
-        V_sub = VS_ + k_sky ** 2 * VK_on                    # zeros when no variance is available (keeps the pixels valid)
-        k_med = float(np.nanmedian(k_sky)) if np.isfinite(k_sky).any() else np.nan
-        self.logger.info('OrderMerge: sky scaled by the fibre ratio k (median %.3f): scale %.3f from %s (%d lines%s)',
-                         k_med, kinfo['scale'], kinfo['src'], kinfo['n'],
-                         '' if kinfo['src'] != 'flat' or 'rejected' not in kinfo else ', sky-line scale %.3f +- %.3f failed the ratio test'
-                         % (kinfo['rejected'], kinfo['err']))
+        if self.mode == 'HS':
+            # HS has no sky fibre: the second fibre is the reference fibre (simultaneous ThAr, or dark). Nothing is
+            # subtracted, so the Sub columns repeat the star fibre and the headers say so (SKYK = 0).
+            kinfo = dict(scale=0.0, err=np.nan, n=0, src='no sky fibre')
+            F_sub = FS.copy(); V_sub = VS_.copy(); k_med = 0.0
+            self.logger.info('OrderMerge: HS mode, fibre %s is the reference fibre: no sky subtraction (Sub = star fibre)',
+                             'U' if star == 'L' else 'L')
+        else:
+            # star minus k x sky, k the fibre throughput ratio (scale from the frame's sky lines x the flat's fibre ratio)
+            r_flat = _flat_ratio(BS, BK_on)
+            k_sky, kinfo = fibre_ratio(FS, VS_, WS, FK_on, VK_on, r_flat, self.mode)
+            F_sub = FS - k_sky * FK_on
+            V_sub = VS_ + k_sky ** 2 * VK_on                    # zeros when no variance is available (keeps the pixels valid)
+            k_med = float(np.nanmedian(k_sky)) if np.isfinite(k_sky).any() else np.nan
+            self.logger.info('OrderMerge: sky scaled by the fibre ratio k (median %.3f): scale %.3f from %s (%d lines%s)',
+                             k_med, kinfo['scale'], kinfo['src'], kinfo['n'],
+                             '' if kinfo['src'] != 'flat' or 'rejected' not in kinfo else ', sky-line scale %.3f +- %.3f failed the ratio test'
+                             % (kinfo['rejected'], kinfo['err']))
         # the two grids
         vstep = VSTEP_KMS.get(self.mode, 1.0)
         wmin = float(np.nanmin([np.nanmin(WAVE_L), np.nanmin(WAVE_U)])); wmax = float(np.nanmax([np.nanmax(WAVE_L), np.nanmax(WAVE_U)]))

@@ -22,7 +22,7 @@ RECIPES = {'bias':  ('RCPBIAS',  '1.3.3'),  # read noise from bias pairs (1.3.2)
            'trace': ('RCPTRACE', '1.3.7'),  # reference tracer (1.3.6); top-pair span (1.3.7)
            'rect':  ('RCPRECT',  '1.3.9'),  # trace taken at the source column, real X1/X2 (1.3.7); interval overlap across the slit (1.3.9)
            'var':   ('RCPVAR',   '1.3.7'),  # no flat term; the master flat's own VAR = UNC^2 (1.3.7)
-           'wave':  ('RCPWAVE',  '1.3.10'),  # 2027 HR/MR line lists (1.3.1); rectification fix and top-pair span (1.3.7); exact linear solve, no duplicate WAVE_*, line-fit cap, interval overlap across the slit (1.3.9); HS seed lists without bad entries, _2027 (1.3.10)
+           'wave':  ('RCPWAVE',  '1.3.11'),  # 2027 HR/MR line lists (1.3.1); rectification fix and top-pair span (1.3.7); exact linear solve, no duplicate WAVE_*, line-fit cap, interval overlap across the slit (1.3.9); HS seed lists without bad entries, _2027 (1.3.10); red HS: far-red line 8103.693 in row 27 of the seed lists, tilt from the night's arc (1.3.11)
            }
 
 
