@@ -26,7 +26,7 @@ def find_files(input_dir):
     return files
 
 
-def SortFiles(input_dir, logger, arm, mode, CAL_RVST=False,propid=None,new_flat=False):
+def SortFiles(input_dir, logger, arm, mode, CAL_RVST=False,propid=None,new_flat=False,with_drift=False):
     """
     Sort HRS FITS files into calibration and science categories.
 
@@ -48,7 +48,12 @@ def SortFiles(input_dir, logger, arm, mode, CAL_RVST=False,propid=None,new_flat=
         - sci
 
     In High-Stability (`HS`) mode, the arc output is replaced by the subset of
-    arc-like reference-fibre files appropriate to that mode.
+    arc-like reference-fibre files appropriate to that mode. The HS one-fibre arcs
+    ('ThAr->Fibre P', and 'ThAr->Fibre O' for frames with the star in fibre P;
+    CAL_STABLE; ThAr in one fibre only) are kept as a list of their
+    own: they are the zero point of the drift measured from the simultaneous ThAr.
+    That list is returned as a sixth item when `with_drift` is set, and is empty
+    in the other modes.
 
     Parameters
     ----------
@@ -63,6 +68,8 @@ def SortFiles(input_dir, logger, arm, mode, CAL_RVST=False,propid=None,new_flat=
         Observing mode, e.g. "HS", "HR", "MR", or "LR".
     CAL_RVST : bool, optional
         If True, only science files with `PROPID == "CAL_RVST"` are retained.
+    with_drift : bool, optional
+        If True, the HS 'ThAr->Fibre P' arcs are returned as a sixth list.
 
     Returns
     -------
@@ -73,6 +80,8 @@ def SortFiles(input_dir, logger, arm, mode, CAL_RVST=False,propid=None,new_flat=
             - arc files (or HS reference-fibre arcs in HS mode)
             - LFC files
             - science files
+        and, with `with_drift`, a sixth:
+            - HS 'ThAr->Fibre P' arcs (drift reference arcs)
     """
     
     files = find_files(input_dir)
@@ -82,6 +91,7 @@ def SortFiles(input_dir, logger, arm, mode, CAL_RVST=False,propid=None,new_flat=
     lfc_files = []
     sci_files = []
     hs_arc_files = []
+    hs_drift_files = []
 
     if arm[0] == "H":
         ax1 = 2074
@@ -171,6 +181,8 @@ def SortFiles(input_dir, logger, arm, mode, CAL_RVST=False,propid=None,new_flat=
                     if np.logical_and(hdr["OBSTYPE"] == "Arc", (hdr["PROPID"] == "CAL_STABLE" or hdr["PROPID"] == "CAL_STABLE")):
                         if hdr["I2STAGE"] == "Reference Fibre":
                             hs_arc_files.append(file)
+                        elif hdr["I2STAGE"] in ("ThAr->Fibre P", "ThAr->Fibre O") and hdr["OBSMODE"] == modefull:
+                            hs_drift_files.append(file)     # one-fibre arcs: 'ThAr->Fibre O' when the star is in P
 
     # Flats: those of the standard exposure time when the night has them (as before). Archive nights often used
     # another one (2015-2016 all modes, HS to 2020): then the exposure time with the most frames, ties going to
@@ -185,6 +197,7 @@ def SortFiles(input_dir, logger, arm, mode, CAL_RVST=False,propid=None,new_flat=
                        ", ".join("%d x %g s" % (len(v), e) for e, v in sorted(flat_groups.items()) if e != et) or "none")
 
     if mode == "HS":
-        return bias_files,flat_files,hs_arc_files,lfc_files,sci_files
+        sorted_files = bias_files,flat_files,hs_arc_files,lfc_files,sci_files
     else:
-        return bias_files,flat_files,arc_files,lfc_files,sci_files
+        sorted_files = bias_files,flat_files,arc_files,lfc_files,sci_files
+    return sorted_files + (hs_drift_files,) if with_drift else sorted_files

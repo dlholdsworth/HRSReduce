@@ -86,6 +86,13 @@ from hrsreduce.utils.provenance import file_is_current, frame_gain
 # Wavelength calibration
 from hrsreduce.wave_cal.wave_cal import WavelengthCalibration
 
+# Drift of the HS mode from the simultaneous ThAr
+from hrsreduce.drift.drift import DriftReferences, SimultaneousDrift
+# Which fibre holds the target, from the frame itself
+from hrsreduce.utils.fibre_id import FibreIdentification
+# HS nights without a both-fibre arc: the sum of the two one-fibre arcs
+from hrsreduce.utils.summed_arc import one_fibre_pair, summed_arc, MAX_GAP_MIN as MAX_ARC_PAIR_GAP_MIN
+
 # Final spectral processing
 from hrsreduce.order_merge.order_merge import OrderMerge
 
@@ -259,8 +266,9 @@ def main(
         # Find input files and sort them by type.
         files = {}
         nights = {}
-        types = ['sci', 'arc', 'lfc', 'flat', 'bias']
-        files['bias'], files['flat'], files['arc'], files['lfc'], files['sci'] = SortFiles(input_dir, logger, arm, mode=m, CAL_RVST=cal_rvst,propid=propid,new_flat=new_way)
+        types = ['sci', 'arc', 'lfc', 'flat', 'bias', 'drift']
+        # 'drift': the HS 'ThAr->Fibre P' arcs, the zero point of the drift from the simultaneous ThAr (empty in the other modes)
+        files['bias'], files['flat'], files['arc'], files['lfc'], files['sci'], files['drift'] = SortFiles(input_dir, logger, arm, mode=m, CAL_RVST=cal_rvst,propid=propid,new_flat=new_way,with_drift=True)
 
         # Saturated flats and flats without light are not used. If none of the night's flats are left, the nearest night with
         # usable flats is used (below), as for a night without flats.
@@ -273,6 +281,7 @@ def main(
         nights['arc'] = yyyymmdd
         nights['lfc'] = yyyymmdd
         nights['sci'] = yyyymmdd
+        nights['drift'] = yyyymmdd
         
         # If no bias frames exist for this night, search nearby nights.
         if not files['bias']:
@@ -311,8 +320,13 @@ def main(
             except Exception:
                 pass
        
+        # HS nights before August 2019 have no both-fibre ('Reference Fibre') arc, only a 'ThAr->Fibre P' and a
+        # 'ThAr->Fibre O' arc (both in the 'drift' list). Their wavelength arc is the sum of those two, made further down
+        # once they are bias-subtracted; no arc of another night is looked for.
+        sum_arcs = m == 'HS' and not files['arc'] and one_fibre_pair(files['drift']) is not None
+
         # If no arcs exist for this night, search nearby nights.
-        if not files['arc']:
+        if not files['arc'] and not sum_arcs:
             logger.warning(
                 f"No ARC files found for instrument: night: {yyyymmdd} in folder: {input_dir} \n    Looking elsewhere...\n"
             )
@@ -328,6 +342,12 @@ def main(
                 os.mkdir(str(base_dir + output_dir_arc))
             except Exception:
                 pass
+
+            # The drift reference goes with the arc of the wavelength solution: the 'ThAr->Fibre P' arcs of that night.
+            nights['drift'] = nights['arc']
+            if m == 'HS':
+                files['drift'] = SortFiles(join(base_dir, arm_colour + "/" + nights['arc'][0:4] + "/" + nights['arc'][4:8] + "/raw/"),
+                                           logger, arm, mode=m, with_drift=True)[5]
             
         # Science files are mandatory for reduction output, but pipeline does not abort here.
         if not files['sci']:
@@ -383,13 +403,17 @@ def main(
         # This loop ensures the correct night's bias is used for each frame type
         # when calibrations come from different nights.
         files_out = {}
-        for type in ['sci', 'arc', 'lfc', 'flat']:
+        for type in ['sci', 'arc', 'lfc', 'flat', 'drift']:
             files_type = {}
             files_tmp = {}
             files_tmp2 = {}
             tmp_nights = {}
             files_type[str(type)] = files[type]
             tmp_nights['bias'] = nights[type]
+            if not files[type] and (type == 'drift' or (type == 'arc' and sum_arcs)):
+                # no one-fibre arcs (always so outside HS), or an HS night whose arc is made below: nothing to do
+                files_out[type] = []
+                continue
 
             # Use the already-constructed master bias if the nights match. The frames are written to the reduced folder of
             # their own night, which is not the science night when the bias and this type both come from another night.
@@ -421,6 +445,18 @@ def main(
         # Replace original files dictionary with bias-subtracted outputs.
         del files
         files = files_out
+
+        if sum_arcs:
+            try:
+                p_arc, o_arc, gap = one_fibre_pair(files['drift'])
+                files['arc'] = [summed_arc(p_arc, o_arc)]
+            except Exception as e:
+                logger.error(f"No both-fibre arc on {yyyymmdd} and the two one-fibre arcs could not be added "
+                             f"({e.__class__.__name__}: {e}): {arm_colour} {m} is not reduced")
+                continue
+            log = logger.warning if gap > MAX_ARC_PAIR_GAP_MIN else logger.info
+            log(f"No both-fibre arc on {yyyymmdd}: the wavelength arc is the sum of {os.path.basename(p_arc)} and "
+                f"{os.path.basename(o_arc)}, taken {gap:.1f} min apart ({os.path.basename(files['arc'][0])})")
         
         # Calculate the master flat frame.
         master_flat = MasterFlat(files['flat'], nights, input_dir, output_dir, base_dir, arm_colour, yyyymmdd, m, plot).create_masterflat()
@@ -549,21 +585,43 @@ def main(
                 logger.info("Arc file already processed")
             master_waves.append(MasterWave)
 
+        # HS: the drift of each science frame is measured from the ThAr in its reference fibre against a 'ThAr->Fibre P'
+        # arc. Such an arc goes through the same steps as the other arcs (sum extraction) when a science frame needs it:
+        # the one nearest in time to the arc of the frame's Master Wave.
+        def prepare_drift_arc(drift_file, wave_file):
+            VarExts(drift_file, master_bias, master_flat).run()
+            _ = OrderRectification(drift_file, master_flat, order_file, arm_colour, m, base_dir, super_arc=super_lfc, tilt_file=tilt_file, kernel=RECT_KERNEL).perform()
+            SlitCorrection(drift_file, header_ext, order_file_rect, arm[0], m, base_dir, yyyymmdd, plot=plot, super_arc=super_lfc).correct()
+            SpectralExtraction(drift_file, master_flat, wave_file, order_file_rect, arm_colour, m, base_dir, extraction_method=1).extraction()
+        drift_references = DriftReferences(files['drift'], arm[0], prepare_drift_arc)
+
         # Process science frames fully: variance, rectification, slit correction,
         # extraction, and order merging.
         for sci_file in files['sci']:
             logger.info(f"Processing Science file: {sci_file}")
+            # Which fibre holds the target (STARFIB): found on the bias-subtracted frame with the flat and its trace,
+            # before anything else is done to it. HS: the other fibre is the reference fibre (ThAr, comb or dark);
+            # the other modes: the other fibre is the sky fibre (the order merge follows STARFIB).
+            roles = FibreIdentification(sci_file, master_flat, order_file, m).execute()
             VarExts(sci_file, master_bias, master_flat).run()
             _ = OrderRectification(sci_file, master_flat, order_file, arm_colour, m, base_dir, super_arc=super_lfc, tilt_file=tilt_file, kernel=RECT_KERNEL).perform()
             SlitCorrection(sci_file, header_ext, order_file_rect, arm[0], m, base_dir, yyyymmdd, plot=plot, super_arc=super_lfc).correct()
             # the arc nearest in time (W19); ARCDT in the product gives the time between them
             MasterWave = nearest_master_wave(sci_file, master_waves) or MasterWave
-            SpectralExtraction(sci_file, master_flat, MasterWave, order_file_rect, arm_colour, m, base_dir).extraction()
+            if m == 'HS':
+                # the reference fibre by a plain sum, as in the drift reference arc; then the drift, which goes into the
+                # header and, when it is applied (DRIFTFLG OK or POOR FIT), into the extensions WAVE_L_DRIFT and
+                # WAVE_U_DRIFT (WAVE_L, WAVE_U stay)
+                ref_fibre = roles.other
+                SpectralExtraction(sci_file, master_flat, MasterWave, order_file_rect, arm_colour, m, base_dir, sum_fibres=(ref_fibre,)).extraction()
+                SimultaneousDrift(sci_file, drift_references.for_wave(MasterWave, ref_fibre), arm[0], fibre=ref_fibre).execute()
+            else:
+                SpectralExtraction(sci_file, master_flat, MasterWave, order_file_rect, arm_colour, m, base_dir).extraction()
             OrderMerge(sci_file, master_flat, arm, m, plot=False).execute()
         
         # Optional cleanup of remaining intermediate files.
         if clean:
-            for type in ['sci', 'arc', 'lfc', 'flat']:
+            for type in ['sci', 'arc', 'lfc', 'flat', 'drift']:
                 for file in files[type]:
                     try:
                         os.remove(file)

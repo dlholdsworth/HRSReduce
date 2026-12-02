@@ -1045,7 +1045,8 @@ class OrderMerge():
         Written into the science file and copied to ``<frame>_product.fits``:
             MERGED_LOG, MERGED_LIN : binary tables with columns Wave, Flux_L, Var_L, Flux_U, Var_U, Flux_Sub, Var_Sub
                                      (Flux = counts / blaze; Sub = star fibre minus sky fibre, normalised by the star
-                                     blaze; Var the variance of each)
+                                     blaze; Var the variance of each); in HS, when the drift from the simultaneous
+                                     ThAr was applied (DRIFTAPP), also Wave_Drift = Wave x (1 - DRIFT / c)
             FIBRE_L/U, FIBRE_L/U_VAR, WAVE_L/U, BLAZE_L/U : the native per-order arrays (row r = echelle order ORDER0 - r)
         Optional, for old readers (module flags): the linear spectra as image extensions and per-order ORD tables.
         Order ends: pixels whose raw blaze departs from its smoothed form (detector edges, truncated apertures, defect
@@ -1064,14 +1065,20 @@ class OrderMerge():
             FIBRE_U = np.array(hdu['FIBRE_U'].data, dtype=float); WAVE_U = np.array(hdu['WAVE_U'].data, dtype=float)
             VAR_L = np.array(hdu['FIBRE_L_VAR'].data, dtype=float) if 'FIBRE_L_VAR' in hdu else None
             VAR_U = np.array(hdu['FIBRE_U_VAR'].data, dtype=float) if 'FIBRE_U_VAR' in hdu else None
+            # HS: the drift from the simultaneous ThAr, when it was measured well enough to be applied (DRIFTAPP)
+            drift_ms = hdu[0].header.get('DRIFT') if hdu[0].header.get('DRIFTAPP') is True else None
+            if not isinstance(drift_ms, (int, float)):
+                drift_ms = None
+            star_found = str(hdu[0].header.get('STARFIB', '')).strip()        # hrsreduce/utils/fibre_id.py
         with fits.open(self.flat) as hdu:
             BLAZE_L = np.array(hdu['BLAZE_L'].data, dtype=float); BLAZE_U = np.array(hdu['BLAZE_U'].data, dtype=float)
         have_var = VAR_L is not None and VAR_U is not None
         if not have_var:
             logger.warning('OrderMerge: no FIBRE_*_VAR in the extracted file; the merged variances are left empty')
             VAR_L = np.zeros(FIBRE_L.shape); VAR_U = np.zeros(FIBRE_U.shape)        # placeholders so that pixels stay valid; the Var columns are written as NaN
-        # fibre names stay physical; the target sits in the upper fibre in LR, in the lower fibre otherwise
-        star = 'U' if self.mode == 'LR' else 'L'
+        # fibre names stay physical; the target's fibre is the one found on the frame (STARFIB), else the usual one:
+        # the upper fibre in LR, the lower fibre otherwise
+        star = star_found if star_found in ('L', 'U') else ('U' if self.mode == 'LR' else 'L')
         # detector regions excluded from the merge (blue arm), as before
         if self.arm == 'H':
             for a in (FIBRE_L, FIBRE_U, BLAZE_L, BLAZE_U, VAR_L, VAR_U):
@@ -1147,7 +1154,12 @@ class OrderMerge():
                                  fits.Column(name='Var_U', format='E', unit='(counts/blaze)^2', array=V_U.astype(np.float32)),
                                  fits.Column(name='Flux_Sub', format='E', unit='counts/blaze', array=S_s.astype(np.float32)),
                                  fits.Column(name='Var_Sub', format='E', unit='(counts/blaze)^2', array=V_s.astype(np.float32))])
+            if drift_ms is not None:
+                # the same bins on the drift-corrected wavelength scale (Wave itself is left as it is)
+                cols = cols + fits.ColDefs([fits.Column(name='Wave_Drift', format='D', unit='Angstrom', array=lam * (1.0 - drift_ms / (C_KMS * 1000.0)))])
             t = fits.BinTableHDU.from_columns(cols, name=grid); h = t.header
+            if drift_ms is not None:
+                h['DRIFT'] = (drift_ms, '[m s^-1] Wave_Drift = Wave x (1 - DRIFT / c)')
             h['WGRID'] = ('log' if grid == 'MERGED_LOG' else 'linear', 'wavelength grid of the Wave column')
             h['WAVE0'] = (float(lam[0]), 'first wavelength (Angstrom, air)')
             h['WAVEN'] = (float(lam[-1]), 'last wavelength (Angstrom, air)')

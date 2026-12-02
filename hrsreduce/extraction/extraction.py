@@ -14,6 +14,7 @@ from astropy.time import Time
 
 # Local dependencies
 from hrsreduce.extraction.alg import SpectralExtractionAlg
+from hrsreduce.utils.target_coords import resolve_target
 
 #TODO: Run a test to see if the file has been processed (check FITS extension) to avoid running many times. (Not normally an issue, but testing/development will be slow otherwise)
 #TODO: Add in VAR details to get a realistic error
@@ -112,7 +113,7 @@ def arc_time_offset_h(sci_header, arc_file):
 
 class SpectralExtraction():
 
-    def __init__(self, sci_frame, flat_frame,arc_frame,order_trace_file, sarm,mode,base_dir,extraction_method=0):
+    def __init__(self, sci_frame, flat_frame,arc_frame,order_trace_file, sarm,mode,base_dir,extraction_method=0,sum_fibres=()):
 
         self.input_spectrum = sci_frame
         self.input_flat = flat_frame
@@ -120,6 +121,10 @@ class SpectralExtraction():
         self.order_trace_file = order_trace_file
         self.rectification_method = 2 # Normal to the order trace: 0, vertical:1, none: 2
         self.extraction_method = extraction_method #0 # Optimal extraction: 0, sum: 1, no: 2
+        # Fibres ('U', 'L') taken by a plain sum whatever extraction_method says. HS science frames: the reference
+        # fibre, whose ThAr lines have to be extracted as those of the drift reference arc are (the optimal
+        # extraction moves them by 20-60 m/s).
+        self.sum_fibres = tuple(sum_fibres)
         self.arm = sarm
         self.mode = mode
         self.base_dir = base_dir
@@ -253,6 +258,23 @@ class SpectralExtraction():
             for i in range(n_ord):
                 _, return_dict[i], _ = self.alg.extract_spectrum(o_set[(2*i):(2*i)+2], i, {}, self.input_spectrum)
 
+            # The fibres of sum_fibres again, by a plain sum, in place of the result above. Of a pair of traces the
+            # first is fibre L and the second fibre U.
+            method_of = {'U': self.extraction_method, 'L': self.extraction_method}
+            for fib in self.sum_fibres:
+                if self.extraction_method == SpectralExtractionAlg.SUM:
+                    continue
+                k = {'L': 0, 'U': 1}[fib]
+                self.alg.extraction_method = SpectralExtractionAlg.SUM
+                try:
+                    for i in range(n_ord):
+                        _, one, _ = self.alg.extract_spectrum(o_set[(2*i)+k:(2*i)+k+1], i, {}, self.input_spectrum)
+                        for key in ('spectral_extraction_result', 'spectral_extraction_variance'):
+                            return_dict[i][key].iloc[k] = one[key].iloc[0].to_numpy()
+                finally:
+                    self.alg.extraction_method = self.extraction_method
+                method_of[fib] = SpectralExtractionAlg.SUM
+
             data_df = pd.DataFrame.from_dict(return_dict[0]['spectral_extraction_result'],dtype=float)
             data_U = pd.DataFrame(columns=data_df.columns,dtype=float)
             data_L = pd.DataFrame(columns=data_df.columns,dtype=float)
@@ -315,7 +337,7 @@ class SpectralExtraction():
                     else:
                         Ext_ords_U = fits.ImageHDU(data=data_U, name="FIBRE_U")
                     Ext_ords_U.header["NORDS"] =  ((data_U.shape[0]),"Number of extracted orders")
-                    Ext_ords_U.header["E_MTHD"] = ((self.extraction_method),"Extraction Method. 0: optimal, 1: sum")
+                    Ext_ords_U.header["E_MTHD"] = ((method_of['U']),"Extraction Method. 0: optimal, 1: sum")
                     Ext_ords_U.header["R_MTHD"] = ((self.rectification_method), "Rectification Method. 0: Norm, 1: Vert, 2: None")
                     Ext_ords_U.header["FLATFILE"] = (str(os.path.basename(self.input_flat)),"Input flat for extraction")
                     Ext_ords_U.header["ORDFILE"] = (str(os.path.basename(self.order_trace_file)),"Order trace file")
@@ -330,7 +352,7 @@ class SpectralExtraction():
                     else:
                         Ext_ords_L = fits.ImageHDU(data=data_L, name="FIBRE_L")
                     Ext_ords_L.header["NORDS"] =  ((data_L.shape[0]),"Number of extracted orders")
-                    Ext_ords_L.header["E_MTHD"] = ((self.extraction_method),"Extraction Method. 0: optimal, 1: sum")
+                    Ext_ords_L.header["E_MTHD"] = ((method_of['L']),"Extraction Method. 0: optimal, 1: sum")
                     Ext_ords_L.header["R_MTHD"] = ((self.rectification_method), "Rectification Method. 0: Norm, 1: Vert, 2: None")
                     Ext_ords_L.header["FLATFILE"] = (str(os.path.basename(self.input_flat)),"Input flat for extraction")
                     Ext_ords_L.header["ORDFILE"] = (str(os.path.basename(self.order_trace_file)),"Order trace file")
@@ -371,10 +393,11 @@ class SpectralExtraction():
     def barycentric(self, hdr):
         """Write BARYRV, BRV_PRE, BJD, BARYSRC and the start-time cards of a science frame into hdr. Never raises.
 
-        The target is resolved by name (SIMBAD, through barycorrpy); if that fails, the header RA/DEC (J2000) are used.
-        If those are missing or unusable too, or the start time cannot be found, BARYRV and BJD are written as nan and
-        BARYSRC says why, so that the frame is still reduced. TELRA/TELDEC are deliberately not used (the telescope
-        pointing can be far from the target).
+        The target is resolved by its OBJECT name at SIMBAD: Strasbourg first, then the Harvard mirror (see
+        utils/target_coords.py), and BARYSRC says which of the two answered. If neither gives the star, the header
+        RA/DEC (J2000) are used, without proper motion or parallax. If those are missing or unusable too, or the start
+        time cannot be found, BARYRV and BJD are written as nan and BARYSRC says why, so that the frame is still
+        reduced. TELRA/TELDEC are deliberately not used (the telescope pointing can be far from the target).
         """
         name = os.path.basename(self.input_spectrum)
 
@@ -409,13 +432,18 @@ class SpectralExtraction():
         alt = hdr["SITEELEV"]
         target = hdr.get("OBJECT", "")
 
-        try:
-            BCV = barycorrpy.get_BC_vel(JDUTC=jd, starname=target, lat=lat, longi=lon, alt=alt, leap_update=True, ephemeris='de430')
-            BJD = barycorrpy.JDUTC_to_BJDTDB(jd, starname=target, lat=lat, longi=lon, alt=alt)
-            write(BCV[0][0] / 1000., BJD[0][0], 'True', 'SIMBAD')
-            return
-        except Exception:
-            pass
+        # SIMBAD values of the star (asked once per target and run), handed to barycorrpy as they are
+        star, src = resolve_target(target)
+        if star is not None:
+            try:
+                BCV = barycorrpy.get_BC_vel(JDUTC=jd, lat=lat, longi=lon, alt=alt, leap_update=True, ephemeris='de430', **star)
+                BJD = barycorrpy.JDUTC_to_BJDTDB(jd, lat=lat, longi=lon, alt=alt, **star)
+                write(BCV[0][0] / 1000., BJD[0][0], 'True', src)
+                return
+            except Exception as e:
+                src = f"SIMBAD values not usable, {type(e).__name__}: {e}"
+        self.logger.info(f"SpectralExtraction: {target!r} not resolved at SIMBAD for {name} ({src}); "
+                         f"trying the header RA/DEC")
         try:
             co = SkyCoord(hdr["RA"], hdr["DEC"], unit=(u.hourangle, u.deg))
             BCV = barycorrpy.get_BC_vel(JDUTC=jd, ra=co.ra.degree, dec=co.dec.degree, lat=lat, longi=lon, alt=alt, leap_update=True, ephemeris='de430')
