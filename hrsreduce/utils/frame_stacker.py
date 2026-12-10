@@ -218,6 +218,10 @@ class FrameStacker:
         else:
             mask = np.zeros(a.shape, dtype=bool)
 
+        # A pixel where every frame is rejected (the frames fall into two groups either side of their median) keeps
+        # all its frames: an empty pixel in the stack is worse than an unclipped mean.
+        mask &= ~np.all(mask, axis=0)
+
         mx = ma.masked_array(a, mask)
         avg = ma.getdata(mx.mean(axis=0))
         cnt = ma.getdata(ma.count(mx, axis=0))

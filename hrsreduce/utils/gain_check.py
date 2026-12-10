@@ -8,7 +8,9 @@ The check never stops a reduction.
 
 The frames come bias-subtracted and in electrons with the applied gain g_a, so the photon variance is m / k with
 k = g_true / g_a (k = 1 when the applied gain is right) and the measured gain is k g_a. Each set of at least
-MIN_FRAMES flats of one night and exposure time is one estimate:
+MIN_FRAMES flats of one night, exposure time and calibration block (BLOCKID) is one estimate; flats of two blocks
+differ in how the fibres are lit (HS 2025-11-09: 9 + 9 frames, lamp level 1 : 0.67, fibre balance 2.7 % apart), which
+frames pooled into one set show as extra variance, i.e. as a gain 20 % too low:
   1. the frames are scaled to a common lamp level (median of their brightest 10 % of pixels);
   2. pixels more than 8 sigma from the median frame in any frame (cosmic rays, defects) are left out;
   3. large-scale differences between the frames (lamp colour drift, the shutter pattern of short exposures) are
@@ -180,14 +182,15 @@ def check_gain(frames, files, exptimes, read_noise, arm, logger=None):
             regions = [(slice(0, frames.shape[1]), slice(0, frames.shape[2]))]
         groups = {}
         for i, (f, h) in enumerate(zip(files, hdrs)):
-            groups.setdefault((_night(f, h), round(float(exptimes[i]), 2), ' '.join(used[i])), []).append(i)
+            groups.setdefault((_night(f, h), round(float(exptimes[i]), 2), ' '.join(used[i]),
+                               str(h.get('BLOCKID', '')).strip()), []).append(i)
         sets = {key: idx for key, idx in groups.items() if len(idx) >= MIN_FRAMES}
         if not sets:
-            cards['GAINFLAG'] = (f'NO SET: <{MIN_FRAMES} flats per exptime', 'Gain check of the flats')
+            cards['GAINFLAG'] = (f'NO SET: <{MIN_FRAMES} flats per exptime and block', 'Gain check of the flats')
             return cards
         rn2 = float(read_noise) ** 2
         results, reasons, nfr = [[] for _ in regions], [], 0
-        for (night, et, _), idx in sorted(sets.items()):
+        for (night, et, _, _), idx in sorted(sets.items()):
             g_a = [float(u) for u in used[idx[0]]] if len(used[idx[0]]) >= namps else [ga[idx[0]]] * namps
             nfr += len(idx)
             for a, (rows, cols) in enumerate(regions):

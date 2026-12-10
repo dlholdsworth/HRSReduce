@@ -34,8 +34,9 @@ Constructor:
                        mapping_cache_dir=None,
                        tilt_file=None, kernel="linear", overwrite=False)
 
-    tilt_file : *_Curvature.npz from slit_correction (tilt[n_orderlet,
-                n_col], shear[...]); None -> vertical rectification only.
+    tilt_file : *_Curvature.npz from slit_correction (tilt[n_row, n_col],
+                shear[...], trace_rows[n_row] = the row of the order trace
+                of each tilt row); None -> vertical rectification only.
     kernel    : "linear" (bilinear, no overshoot) or "lanczos2" / "lanczos3"
                 (sharper, small ringing beside bright lines), or one of these
                 with "_overlap" ("lanczos2_overlap", the pipeline default): the
@@ -228,13 +229,20 @@ class OrderRectification:
         self._tilt_lines = "ThAr"                 # what the tilt was measured on; files written before the comb mode are ThAr
         if self.tilt_file:
             with np.load(self.tilt_file, allow_pickle=True) as tf:
-                self._tilt = np.asarray(tf["tilt"], dtype=float)
-                self._shear = np.asarray(tf["shear"], dtype=float) if "shear" in tf.files else np.zeros_like(self._tilt)
+                tilt = np.asarray(tf["tilt"], dtype=float)
+                shear = np.asarray(tf["shear"], dtype=float) if "shear" in tf.files else np.zeros_like(tilt)
+                # The tilt has one row per row of the rectified order table it was measured on. That table lacks the
+                # orderlets perform() leaves out (outside the image); trace_rows says which row of the order trace
+                # each tilt row belongs to (files written before 1.4.1: one tilt row per row of the trace).
+                rows = np.asarray(tf["trace_rows"], dtype=int) if "trace_rows" in tf.files else np.arange(len(self.o_set))
                 if "tilt_lines" in tf.files:
                     self._tilt_lines = str(tf["tilt_lines"])
-            if self._tilt.shape != (len(self.o_set), self._image_shape[1]):
-                raise ValueError(f"tilt solution {self.tilt_file} has shape {self._tilt.shape}, expected "
-                                 f"({len(self.o_set)}, {self._image_shape[1]}): different order table?")
+            n_trace, nx = len(self.o_set), self._image_shape[1]
+            if tilt.shape != (len(rows), nx) or shear.shape != tilt.shape or rows.min() < 0 or rows.max() >= n_trace:
+                raise ValueError(f"tilt solution {self.tilt_file} has shape {tilt.shape}, expected "
+                                 f"({len(rows)}, {nx}) for an order trace of {n_trace} rows: different order table?")
+            self._tilt = np.full((n_trace, nx), np.nan); self._tilt[rows] = tilt      # NaN: orderlet without a tilt
+            self._shear = np.full((n_trace, nx), np.nan); self._shear[rows] = shear
 
 
     def _subtract_background(self, data: np.ndarray) -> np.ndarray:
@@ -323,6 +331,15 @@ class OrderRectification:
             x, y_mid, y_center, lower, upper = self._order_geometry(int(i), previous if int(i) % 2 == 1 else None)
             previous = (y_center, upper)
             dy = np.arange(-lower, upper, dtype=float)
+            coeff0 = y_center - 20
+            to_pos = coeff0 - lower
+            if to_pos < 0 or to_pos + dy.size > ny:
+                # not in RECT nor in the rectified order table; the tilt measured on that table has no row for it
+                self.logger.warning("OrderRectification: orderlet %d falls outside the image, skipped", i)
+                continue
+            if self._tilt is not None and not np.all(np.isfinite(self._tilt[i, x])):
+                self.logger.warning("OrderRectification: orderlet %d has no tilt solution, skipped", i)
+                continue
             if self._tilt is not None:
                 t = self._tilt[i, x]; s = self._shear[i, x]
                 x_src = x[None, :] + dy[:, None] * t[None, :] + dy[:, None] ** 2 * s[None, :]
@@ -335,11 +352,6 @@ class OrderRectification:
                 y_src = y_mid[None, :] + dy[:, None]
                 x_src = np.broadcast_to(x[None, :].astype(float), y_src.shape)
             strip, strip_var, strip_mask = resample_strip(self._data, self._var, self._bpm, x_src, y_src, self.kernel)
-            coeff0 = y_center - 20
-            to_pos = coeff0 - lower
-            if to_pos < 0 or to_pos + strip.shape[0] > ny:
-                self.logger.warning("OrderRectification: orderlet %d falls outside the image, skipped", i)
-                continue
             sl = slice(to_pos, to_pos + strip.shape[0])
             rect[sl, x] += strip                                             
             if rect_var is not None:

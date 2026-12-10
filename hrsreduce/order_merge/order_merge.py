@@ -3,6 +3,7 @@ import scipy
 from scipy.ndimage.filters import median_filter
 from astropy.io import fits
 from hrsreduce.utils.header_comments import clean_comments
+from hrsreduce.utils.provenance import stamp
 from scipy.linalg import solve_banded #lstsq, solve
 from scipy.signal import savgol_filter
 from itertools import chain
@@ -26,30 +27,43 @@ BALMER_LINES = {'H$\\alpha$': 6562.8, 'H$\\beta$': 4861.3, 'H$\\gamma$': 4340.5,
 SNR_REFERENCE_LINES = ((10, 'green'), (50, 'blue'), (100, 'red'))
 
 
-def _pixel_edges(w):
-    """edges of the native pixels from their centre wavelengths (monotonic)"""
-    e = np.empty(w.size + 1)
-    e[1:-1] = 0.5 * (w[1:] + w[:-1]); e[0] = w[0] - (w[1] - w[0]) / 2; e[-1] = w[-1] + (w[-1] - w[-2]) / 2
-    return e
+def _pixel_widths(w):
+    """widths of the native pixels from their centre wavelengths (ascending); the pixel edges are the mid-points
+    between the centres"""
+    d = np.empty(w.size)
+    d[1:-1] = 0.5 * (w[2:] - w[:-2]); d[0] = w[1] - w[0]; d[-1] = w[-1] - w[-2]
+    return d
 
 
-def _overlap_matrix(e, E):
-    """sparse (n_bins x n_pix) matrix: fraction of native pixel [e_i, e_i+1] that falls in output bin [E_k, E_k+1]"""
-    n_pix = e.size - 1; n_bin = E.size - 1
-    k0 = np.clip(np.searchsorted(E, e[:-1], side='right') - 1, 0, n_bin - 1)
-    k1 = np.clip(np.searchsorted(E, e[1:], side='left') - 1, 0, n_bin - 1)
-    n = k1 - k0 + 1
-    rows_pix = np.repeat(np.arange(n_pix), n)
-    cols = np.repeat(k0, n) + (np.arange(n.sum()) - np.repeat(np.cumsum(n) - n, n))
-    lo = np.maximum(E[cols], e[rows_pix]); hi = np.minimum(E[cols + 1], e[rows_pix + 1])
-    w = np.clip(hi - lo, 0, None) / (e[rows_pix + 1] - e[rows_pix])
-    return coo_matrix((w, (cols, rows_pix)), shape=(n_bin, n_pix)).tocsr()
+def _rebin_matrix(w, E):
+    """sparse (n_bins x n_pix) matrix that takes the counts of the native pixels with centres w (ascending) to the
+    output bins with edges E.
+
+    The counts per Angstrom (counts / pixel width) are taken to run in straight lines between the pixel centres, and a
+    bin gets the integral of that line over its width.  Bins finer than the pixels therefore follow the line between
+    two pixels, with no step at the pixel edges (until 1.4.1 a pixel was a flat block, which made a staircase of every
+    HR and HS spectrum); bins wider than the pixels collect the counts of the pixels inside them.  The counts of the
+    order are conserved."""
+    n_pix = w.size; n_bin = E.size - 1
+    d = _pixel_widths(w)
+    # the pixel centres and the bin edges cut the order into pieces; each piece lies in one bin and between one pair
+    # of centres
+    pts = np.union1d(w, E[(E > w[0]) & (E < w[-1])])
+    a, b = pts[:-1], pts[1:]; mid = 0.5 * (a + b)
+    j = np.clip(np.searchsorted(w, mid, side='right') - 1, 0, n_pix - 2)       # between the centres j and j+1
+    k = np.searchsorted(E, mid, side='right') - 1                               # in bin k
+    ok = (k >= 0) & (k < n_bin)
+    a, b, mid, j, k = a[ok], b[ok], mid[ok], j[ok], k[ok]
+    u = (mid - w[j]) / (w[j + 1] - w[j])        # a straight line is integrated exactly by its value at the middle of the piece
+    vals = np.concatenate([(b - a) * (1.0 - u) / d[j], (b - a) * u / d[j + 1]])
+    return coo_matrix((vals, (np.concatenate([k, k]), np.concatenate([j, j + 1]))), shape=(n_bin, n_pix)).tocsr()
 
 
 def _rebin_order(w, F, V, B, E, extra=None):
-    """Flux-conserving rebin of one order onto the bins with edges E: every native pixel's counts are distributed over
-    the bins it overlaps (variance with the squared fractions, blaze like the counts).  Pixels without a finite flux,
-    variance or blaze carry nothing and invalidate the bins they touch; bins not fully inside the order are invalid.
+    """Flux-conserving rebin of one order onto the bins with edges E: the counts per Angstrom run in straight lines
+    between the pixel centres and every bin gets the integral over its width (see _rebin_matrix; variance with the
+    squared weights, blaze like the counts).  Pixels without a finite flux, variance or blaze carry nothing and
+    invalidate the bins they reach (those within one pixel of them); bins not fully inside the order are invalid.
     `extra` (same shape as F) is rebinned like the blaze and returned as a fifth element.
     Returns (counts, variance, blaze, valid[, extra]) per bin, or None if the order is unusable."""
     okw = np.isfinite(w)
@@ -58,7 +72,7 @@ def _rebin_order(w, F, V, B, E, extra=None):
     w, F, V, B = w[okw], F[okw], V[okw], B[okw]
     order = np.argsort(w); w, F, V, B = w[order], F[order], V[order], B[order]
     valid = np.isfinite(F) & np.isfinite(V) & np.isfinite(B) & (B > 0)
-    M = _overlap_matrix(_pixel_edges(w), E); M2 = M.multiply(M)
+    M = _rebin_matrix(w, E); M2 = M.multiply(M)
     counts = M @ np.where(valid, F, 0.0); var = M2 @ np.where(valid, V, 0.0); blaze = M @ np.where(valid, B, 0.0)
     touched_bad = (M @ (~valid).astype(float)) > 0
     inside = (E[:-1] >= w[0]) & (E[1:] <= w[-1])
@@ -1036,7 +1050,8 @@ class OrderMerge():
 
         Both fibres are read from the extracted science file (counts, wavelengths and, when present, the variance
         propagated by the extraction) and the blaze from the master flat.  Each order is placed on the output grid by
-        flux-conserving rebinning (every native pixel's counts are distributed over the output bins it overlaps), the
+        flux-conserving rebinning (the counts per Angstrom run in straight lines between the pixel centres and each
+        output bin gets the integral over its width, so bins finer than the pixels show no steps at the pixel edges), the
         overlapping orders are combined with the blaze as weight, and the variance is carried through the same
         operations.  Two grids are produced from the same engine, both with a constant velocity step per mode
         (``VSTEP_KMS``): a logarithmic grid (constant km/s per bin) and a linear grid (constant Angstrom per bin, the
@@ -1170,8 +1185,9 @@ class OrderMerge():
                 h['WSTEP'] = (dlam, 'step (Angstrom): Wave[i] = WAVE0 + i * WSTEP')
             h['STARFIB'] = (star, 'fibre holding the target; Sub = star - sky')
             h['MRGMETH'] = ('flux-conserving rebin', 'orders combined with weights MRGWGT')
+            h['MRGPIX'] = ('linear', 'counts per A: lines between pixel centres')
             h['MRGWGT'] = ('inverse variance' if have_var else 'blaze', 'order weights in overlaps (x end fade)')
-            h['VARNOTE'] = ('bins < 1 pixel are correlated', 'Var columns; see VSTEP')
+            h['VARNOTE'] = ('neighbouring bins are correlated', 'Var columns; see VSTEP')
             h['BLZDEVMN'] = (BLAZE_DEV_MIN, 'blaze departure limit, at least this fraction')
             h['BLZDEVNS'] = (BLAZE_DEV_NSIG, 'blaze departure limit, local photon sigma')
             h['EDGEFADE'] = (EDGE_FADE_FRAC, 'order weight faded over this end fraction')
@@ -1213,6 +1229,7 @@ class OrderMerge():
                         cols = fits.ColDefs([fits.Column(name='Wave', format='D', unit='Angstrom', array=W[o]), fits.Column(name='Flux', format='E', unit='count', array=F[o]),
                                              fits.Column(name='Var', format='E', unit='count^2', array=V[o]), fits.Column(name='Blaze', format='E', unit='count', array=B[o])])
                         t = fits.BinTableHDU.from_columns(cols, name=f'ORD{starting_ord - o}_{fib}'); t.header['SAMPLING'] = ('native pixels', 'no resampling'); HDU.append(t)
+            stamp(HDU[0].header, 'sci')      # recipe key: a later run leaves a frame with a current product alone
             clean_comments(HDU)      # no slash in header comments (some FITS viewers cut the card there)
             HDU.writeto(self.spec, overwrite=True)
             # ---- the data product: the native arrays (float32, wavelengths in double) and the merged tables ----

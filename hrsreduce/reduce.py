@@ -81,7 +81,7 @@ MAX_LFC_TILT_TRIES = 3             # tilt_source='lfc': comb frames tried in tur
 
 # Spectral extraction
 from hrsreduce.extraction.extraction import SpectralExtraction, frame_mid_jd
-from hrsreduce.utils.provenance import file_is_current, frame_gain
+from hrsreduce.utils.provenance import file_is_current, frame_gain, product_is_current
 
 # Wavelength calibration
 from hrsreduce.wave_cal.wave_cal import WavelengthCalibration
@@ -123,6 +123,42 @@ def nearest_master_wave(sci_file, master_waves):
     logger.info(f"Wavelength scale of {os.path.basename(sci_file)}: {os.path.basename(waves[k])}, "
                 f"{(t_sci - t_arc[k]) * 24.:+.2f} h from the science frame")
     return waves[k]
+
+
+def frames_for_master(kind, raw_files, base_dir, arm_colour, sarm, night, mode=None):
+    """The raw bias or flat frames of `night` when its master still has to be made; [] when the master is on disk and
+    current (recipe and gain). These frames are only used to make the master, so with a current one there is nothing
+    to do with them: processing them anyway meant trimming, gain-correcting and (the flats) bias-subtracting them on
+    every run, only to delete them again. MasterBias and MasterFlat read the master from disk when given no frames."""
+    reduced = base_dir + arm_colour + "/" + night[0:4] + "/" + night[4:8] + "/reduced/"
+    master = reduced + master_name(kind, sarm, night, mode)
+    if not product_is_current(master, kind, raw_files, sarm, night):
+        return raw_files
+    logger.info(f"{os.path.basename(master)} is on disk and current: its {len(raw_files)} raw frames are not processed again")
+    return []
+
+
+def master_name(kind, sarm, night, mode=None):
+    """File name of the Master Bias ('bias') or of the Master Flat of `mode` ('flat') of `night`."""
+    return ("Master_Bias_" if kind == 'bias' else mode + "_Master_Flat_") + sarm + night + ".fits"
+
+
+def science_frames_to_reduce(raw_files, reduced_dir, sarm, night, calibrations):
+    """The science frames of `raw_files` that still have to be reduced. A frame is left out when its product
+    (<frame>_product.fits in `reduced_dir`) is on disk, current (recipe and gain) and made with the calibrations of
+    this run: `calibrations` gives, for the header keys MSTRBIAS, MSTRFLAT and MSTRWAVE, the file names this run
+    would use. Every other frame is reduced: no product, an older recipe, another gain or other calibrations."""
+    from astropy.io import fits
+    todo = []
+    for raw in raw_files:
+        product = reduced_dir + os.path.splitext(os.path.basename(raw))[0] + "_product.fits"
+        if product_is_current(product, 'sci', [raw], sarm, night):
+            header = fits.getheader(product)
+            if all(str(header.get(key, '')).strip() in names for key, names in calibrations.items()):
+                logger.info(f"{os.path.basename(product)} is on disk and current: {os.path.basename(raw)} is not reduced again")
+                continue
+        todo.append(raw)
+    return todo
 
 
 def main(
@@ -381,6 +417,19 @@ def main(
             --  Merge orders
         '''
         
+        # Science frames whose product is on disk, current and made with the calibrations of this run are left out
+        # (see science_frames_to_reduce): the same master bias and master flat, and the Master Wave of one of this
+        # run's arcs.
+        files['sci'] = science_frames_to_reduce(
+            files['sci'], output_dir, arm[0], yyyymmdd,
+            {'MSTRBIAS': {master_name('bias', arm[0], nights['bias'])},
+             'MSTRFLAT': {master_name('flat', arm[0], nights['flat'], m)},
+             'MSTRWAVE': {m + "_Master_Wave_" + arm[0] + os.path.basename(a)[-17:-5] + ".fits" for a in files['arc']}})
+
+        # Bias and flat frames whose master is on disk and current are left out (see frames_for_master).
+        files['bias'] = frames_for_master('bias', files['bias'], base_dir, arm_colour, arm[0], nights['bias'])
+        files['flat'] = frames_for_master('flat', files['flat'], base_dir, arm_colour, arm[0], nights['flat'], m)
+
         # Apply detector-level corrections (e.g. overscan, gain, orientation).
         files = L0Corrections(files, nights, yyyymmdd, input_dir, output_dir, base_dir, arm).run()
 
@@ -410,8 +459,9 @@ def main(
             tmp_nights = {}
             files_type[str(type)] = files[type]
             tmp_nights['bias'] = nights[type]
-            if not files[type] and (type == 'drift' or (type == 'arc' and sum_arcs)):
-                # no one-fibre arcs (always so outside HS), or an HS night whose arc is made below: nothing to do
+            if not files[type]:
+                # nothing of this type to subtract a bias from: no one-fibre arcs (always so outside HS), an HS night
+                # whose arc is made below, flats whose master is already on disk, no comb or science frames
                 files_out[type] = []
                 continue
 
@@ -427,6 +477,7 @@ def main(
                 output_dir_tmp = str(base_dir + arm_colour + "/" + nights[type][0:4] + "/" + nights[type][4:8] + "/reduced/")
                 
                 files_tmp['bias'], _, _, _, _ = SortFiles(input_dir_tmp, logger, arm, mode=m)
+                files_tmp['bias'] = frames_for_master('bias', files_tmp['bias'], base_dir, arm_colour, arm[0], nights[type])
                 files_tmp2 = L0Corrections(files_tmp, tmp_nights, nights[type], input_dir_tmp, output_dir_tmp, base_dir, arm).run()
                 
                 master_bias_tmp = MasterBias(files_tmp2['bias'], input_dir_tmp, output_dir_tmp, arm_colour, nights[type], plot).create_masterbias()

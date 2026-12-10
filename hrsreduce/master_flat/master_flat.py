@@ -250,27 +250,43 @@ class MasterFlat():
             TEM_VAC =np.array(TEM_VAC)
             
             normalised_frames_data=[]
-            
+
             np_flat_frames = np.array(Flat_concat)
             np_exptimes = np.array(exptime)
-            
+
+            # The frames are stacked at a common lamp level. The flats of one night can come from two calibration
+            # blocks with different lamp levels (HS 2025-11-09: 9 + 9 frames, the second set at 0.67 of the first);
+            # stacked as they are, every bright pixel is an outlier of the median frame in all frames and the orders
+            # of the master flat come out empty. The lamp level of a frame is the median of its brightest 10 % of
+            # pixels, per second (as in the gain check); a frame at s times the mean level is treated as one of s times
+            # the exposure, in the normalisation and in the noise model of the stacker.
+            level = np.array([np.median(f[f > np.percentile(f, 90)]) for f in np_flat_frames], dtype=float) / np_exptimes
+            if np.all(np.isfinite(level)) and np.all(level > 0):
+                lamp = level / level.mean()
+            else:
+                lamp = np.ones(len(level))
+            lamp_range = float(lamp.max() / lamp.min())
+            if lamp_range > 1.05:
+                logger.info("The lamp level of the {} flats differs by a factor of {:.2f} between frames; they are stacked "
+                            "at a common level".format(len(lamp), lamp_range))
+            eff_exptimes = np_exptimes * lamp
+
             for i in range(0,len(np_flat_frames)):
                 frame_data = np_flat_frames[i]
-                exptime = np_exptimes[i]
-                
-                logger.debug('Normalizing flat image: i,fitsfile,exp_time = {},{},{}'.format(i,Flat_files_short[i],exptime))
-                
-                normalised_frames_data.append(frame_data / exptime)       # Separately normalise by EXPTIME.
+
+                logger.debug('Normalizing flat image: i,fitsfile,exp_time,lamp = {},{},{},{}'.format(i,Flat_files_short[i],np_exptimes[i],lamp[i]))
+
+                normalised_frames_data.append(frame_data / eff_exptimes[i])       # Separately normalise by EXPTIME and lamp level.
 
             normalised_frames_data = np.array(normalised_frames_data)
-            
+
             #Stack, rejecting outliers against the expected noise (photon + read noise)
             read_noise = read_noise_from_headers(Flat_files, logger=logger)
 
             # Measure the gain from the flats, as a check of the gain L0Corrections applied (header cards only)
             gain_cards = check_gain(np_flat_frames, Flat_used, np_exptimes, read_noise, self.arm, logger)
             fs = FrameStacker(normalised_frames_data,2.1,logger)
-            flat_avg,flat_var,cnt,flat_unc = fs.compute_noise_model(read_noise, np_exptimes)
+            flat_avg,flat_var,cnt,flat_unc = fs.compute_noise_model(read_noise, eff_exptimes)
             
             '''
             plt.imshow(flat_avg,origin='lower',vmin=0,vmax=5)
@@ -405,6 +421,7 @@ class MasterFlat():
             new_hdu.header['GAINSRC'] = (str(hdu[0].header.get('GAINSRC', 'header')), "Source of the applied gain")
             for key, (value, comment) in gain_cards.items():
                 new_hdu.header[key] = (value, comment)
+            new_hdu.header['LAMPRNG'] = (round(lamp_range, 3), "Lamp level of the flats, brightest / faintest")
             new_hdu.header['INSTRUME'] = (str('HRS'),"Instrument name: High Resolution Spectrograph")
             new_hdu.header['NCCDS'] = (str(hdu[0].header['NCCDS']),"Number of CCDs")
             new_hdu.header['NODCOUNT'] = (str(hdu[0].header['NODCOUNT']), "No. of Nod and Shuffles")

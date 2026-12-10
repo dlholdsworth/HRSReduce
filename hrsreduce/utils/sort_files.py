@@ -3,6 +3,8 @@ import glob
 from astropy.io import fits
 import logging
 
+IODINE_CELL = 'I2 Cell In Beam'      # I2STAGE of frames taken through the iodine cell of the HS bench
+
 def find_files(input_dir):
     """
     Find all FITS files in the specified directory.
@@ -54,6 +56,9 @@ def SortFiles(input_dir, logger, arm, mode, CAL_RVST=False,propid=None,new_flat=
     own: they are the zero point of the drift measured from the simultaneous ThAr.
     That list is returned as a sixth item when `with_drift` is set, and is empty
     in the other modes.
+
+    HS flats and HS science frames taken through the iodine cell (`I2STAGE`
+    'I2 Cell In Beam') are left out: the iodine-cell set-up is not supported.
 
     Parameters
     ----------
@@ -144,7 +149,8 @@ def SortFiles(input_dir, logger, arm, mode, CAL_RVST=False,propid=None,new_flat=
     
     flat_exptime = flat_map[(arm[0],mode,new_flat)]
     flat_groups = {}            # EXPTIME -> flats that match in every other respect
-        
+    n_iodine = {'flats': 0, 'science frames': 0}      # HS frames taken through the iodine cell (left out)
+
     for file in files:
         with fits.open(file) as hdul:
             hdr = hdul[0].header
@@ -159,13 +165,17 @@ def SortFiles(input_dir, logger, arm, mode, CAL_RVST=False,propid=None,new_flat=
                     
                 if hdr["OBSMODE"] == modefull:
                     if np.logical_and(hdr["OBSTYPE"] == "Flat field",hdr["PROPID"] == flat_propid):
-                        if hdr["LAMPID"] == lampid:
+                        if mode == "HS" and str(hdr.get("I2STAGE", "")).strip() == IODINE_CELL:
+                            n_iodine['flats'] += 1
+                        elif hdr["LAMPID"] == lampid:
                             flat_groups.setdefault(float(hdr["EXPTIME"]), []).append(file)
                     elif np.logical_and(hdr["OBSTYPE"] == "Arc",(hdr["PROPID"] == "CAL_ARC" or hdr["PROPID"] == "CAL_STABLE")):
                         if hdr["LAMPID"] == "Th Ar":
                             arc_files.append(file)
                     elif hdr["OBSTYPE"] == "Science":
-                        if CAL_RVST:
+                        if mode == "HS" and str(hdr.get("I2STAGE", "")).strip() == IODINE_CELL:
+                            n_iodine['science frames'] += 1
+                        elif CAL_RVST:
                             if hdr["PROPID"] == "CAL_RVST":
                                 sci_files.append(file)
                         elif propid is not None:
@@ -183,6 +193,10 @@ def SortFiles(input_dir, logger, arm, mode, CAL_RVST=False,propid=None,new_flat=
                             hs_arc_files.append(file)
                         elif hdr["I2STAGE"] in ("ThAr->Fibre P", "ThAr->Fibre O") and hdr["OBSMODE"] == modefull:
                             hs_drift_files.append(file)     # one-fibre arcs: 'ThAr->Fibre O' when the star is in P
+
+    if any(n_iodine.values()):
+        logger.info("Left out in %s: %s taken through the iodine cell (not supported)", input_dir,
+                    " and ".join("%d HS %s" % (n, kind) for kind, n in n_iodine.items() if n))
 
     # Flats: those of the standard exposure time when the night has them (as before). Archive nights often used
     # another one (2015-2016 all modes, HS to 2020): then the exposure time with the most frames, ties going to

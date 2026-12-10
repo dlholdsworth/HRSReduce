@@ -26,7 +26,9 @@ logger = logging.getLogger(__name__)
 P_ARC = 'ThAr->Fibre P'
 O_ARC = 'ThAr->Fibre O'
 MAX_GAP_MIN = 30.0              # a pair further apart than this is still used, with a warning
-MAX_LIGHT_RATIO = 10.0          # the two arcs must be within this factor of each other in light (2018: O = 4-5 x P)
+MAX_LIGHT_RATIO = 30.0          # the two arcs must be within this factor of each other in light. 2015 to July 2019
+                                # the O arc has up to 19 times the light of the P arc (9-11 times for months in the
+                                # blue arm); from August 2019 the O arc has 1-2 % of the P arc (a factor 40-80)
 
 
 def _start(header):

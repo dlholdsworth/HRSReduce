@@ -20,9 +20,10 @@ Slit-tilt and curvature correction for rectified spectral orders.
     5. Robustness: the frame is not re-read from disk for every order,
        column_range is not mutated in place, exceptions are logged instead
        of swallowed, ``arm_col`` is always defined.
-    6. Provenance: ``*_Curvature.npz`` carries a version tag and the order-table
-       row centres it was built for; a file from another version or another
-       order table is recomputed instead of reused.
+    6. Provenance: ``*_Curvature.npz`` carries a version tag, the order-table
+       row centres it was built for and the row of the order trace each of
+       them belongs to (``trace_rows``); a file from another version or
+       another order table is recomputed instead of reused.
 
 New constructor keywords (all optional, defaults reproduce the improved
 behaviour): ``fit_mode`` ("2D" | "1D"), ``curv_degree`` (1 | 2),
@@ -872,12 +873,18 @@ class SlitCorrection():
         tiltfile = glob.glob(curve_file)
 
         ycen_now = np.asarray(self.order_trace_data['Coeff0'], float)
+        # The row of the order trace each row of this (rectified) order table belongs to. OrderRectification leaves an
+        # orderlet that falls outside the image out of the table, so the two need not have the same rows; the
+        # straightening needs this to find the tilt of each orderlet of the trace.
+        trace_rows = (np.asarray(self.order_trace_data['order'], int) if 'order' in self.order_trace_data.columns
+                      else np.arange(ycen_now.size))
         if len(tiltfile):
             try:
                 prev = np.load(tiltfile[0], allow_pickle=True)
                 ok = ("version" in prev.files and int(prev["version"]) == self.CURVATURE_VERSION
                       and prev["tilt"].shape == (ycen_now.size, self.flux.shape[1])
-                      and np.allclose(prev["ycen_rows"], ycen_now, atol=1.0))
+                      and np.allclose(prev["ycen_rows"], ycen_now, atol=1.0)
+                      and np.array_equal(prev["trace_rows"] if "trace_rows" in prev.files else np.arange(ycen_now.size), trace_rows))
             except Exception as e:
                 ok = False
             if not ok:
@@ -960,7 +967,7 @@ class SlitCorrection():
                 
             np.savez(curve_file, tilt=tilt, shear=shear, version=self.CURVATURE_VERSION, ycen_rows=ycen_now,
                      fibre_labels=np.array(self.fibre_labels), fit_mode=self.fit_mode, fit_degree=self.fit_degree, curv_degree=self.curv_degree,
-                     tilt_lines=self.tilt_lines)
+                     tilt_lines=self.tilt_lines, trace_rows=trace_rows)
         else:
             self.logger.info("SlitCorrection -- Using predetermined correction from "+tiltfile[0])
             previous_data = np.load(tiltfile[0],allow_pickle=True)
