@@ -151,14 +151,15 @@ class WavelengthCalibration():
         self.save_diagnostics = os.path.dirname(arc_file)
         self.save_wl_pixel_toggle = True
             
-    def execute(self):
+    def execute(self, remake=False):
         """
         Run the wavelength calibration workflow.
 
         This method checks whether a master wavelength file already exists for
         the current night. If not, it performs the calibration using either
         the HS or non-HS pathway, writes the wavelength solution and precision
-        arrays into the FITS file, and saves a nightly master copy.
+        arrays into the FITS file, and saves a nightly master copy. With `remake`
+        a master wavelength file on disk is replaced.
 
         Returns
         -------
@@ -178,7 +179,7 @@ class WavelengthCalibration():
         dst = (path +"/"+str(self.mode)+"_Master_Wave_"+str(self.arm)+str(obs_date)+".fits")
         diag_plot = (path +"/"+str(self.mode)+"_Master_Wave_Diagnostics_"+str(self.arm)+str(obs_date))
     
-        master_wave = glob.glob(dst)
+        master_wave = [] if remake else glob.glob(dst)
         if master_wave and not file_is_current(master_wave[0], 'wave', gain=frame_gain(self.file)):
             self.logger.info('Master Wave {} was made by an older recipe or with another gain; it is made again'.format(os.path.basename(dst)))
             master_wave = []
@@ -270,11 +271,11 @@ class WavelengthCalibration():
                         
                         wl_soln_U, order_precisions_U,absolute_precision_U  = self.alg.run_wavelength_cal_nonHS(U_fluxs,Su_U_fluxes,ref_U_fluxes,self.linelist_path_U,self.nord, self.arm,self.mode,diag_plot,'_U.png',obs_date)
                         stats_U = dict(getattr(self.alg, 'fit_stats', {}))
-                        self.logger.info("Overall rms (all orders U): {}".format(absolute_precision_U))
+                        self.logger.info("Overall rms (all orders U): {:.2f}".format(absolute_precision_U))
                         
                         wl_soln_L, order_precisions_L, absolute_precision_L = self.alg.run_wavelength_cal_nonHS(L_fluxs,Su_L_fluxes,ref_L_fluxes,self.linelist_path_L,self.nord, self.arm,self.mode,diag_plot,'_L.png',obs_date)
                         stats_L = dict(getattr(self.alg, 'fit_stats', {}))
-                        self.logger.info("Overall rms (all orders L): {}".format(absolute_precision_L))
+                        self.logger.info("Overall rms (all orders L): {:.2f}".format(absolute_precision_L))
                         
                         
                     # An arc made again while its RECT is still current keeps the solution of the earlier run. Readers

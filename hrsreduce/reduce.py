@@ -39,7 +39,6 @@ TBD – Insert project license (e.g. MIT, BSD, GPL).
 
 import logging
 import os
-import glob
 from os.path import dirname, join
 import os.path as _osp
 import numpy as np
@@ -92,6 +91,8 @@ from hrsreduce.drift.drift import DriftReferences, SimultaneousDrift
 from hrsreduce.utils.fibre_id import FibreIdentification
 # HS nights without a both-fibre arc: the sum of the two one-fibre arcs
 from hrsreduce.utils.summed_arc import one_fibre_pair, summed_arc, MAX_GAP_MIN as MAX_ARC_PAIR_GAP_MIN
+# Which arc gives the wavelengths: checks on the arcs, and the search through other nights
+from hrsreduce.utils.arc_check import ArcSearch, ARC_NIGHTS
 
 # Final spectral processing
 from hrsreduce.order_merge.order_merge import OrderMerge
@@ -143,22 +144,33 @@ def master_name(kind, sarm, night, mode=None):
     return ("Master_Bias_" if kind == 'bias' else mode + "_Master_Flat_") + sarm + night + ".fits"
 
 
-def science_frames_to_reduce(raw_files, reduced_dir, sarm, night, calibrations):
+def science_frames_to_reduce(raw_files, reduced_dir, sarm, night, calibrations, arc_search):
     """The science frames of `raw_files` that still have to be reduced. A frame is left out when its product
     (<frame>_product.fits in `reduced_dir`) is on disk, current (recipe and gain) and made with the calibrations of
-    this run: `calibrations` gives, for the header keys MSTRBIAS, MSTRFLAT and MSTRWAVE, the file names this run
-    would use. Every other frame is reduced: no product, an older recipe, another gain or other calibrations."""
+    this run: `calibrations` gives, for the header keys MSTRBIAS and MSTRFLAT, the file names this run would use, and
+    `arc_search` says whether the wavelength arc is the one this run would take (ArcSearch.product_is_settled). Every
+    other frame is reduced: no product, an older recipe, another gain, other calibrations or an arc that fails the
+    checks."""
     from astropy.io import fits
     todo = []
     for raw in raw_files:
         product = reduced_dir + os.path.splitext(os.path.basename(raw))[0] + "_product.fits"
         if product_is_current(product, 'sci', [raw], sarm, night):
             header = fits.getheader(product)
-            if all(str(header.get(key, '')).strip() in names for key, names in calibrations.items()):
+            if (all(str(header.get(key, '')).strip() in names for key, names in calibrations.items())
+                    and arc_search.product_is_settled(header)):
                 logger.info(f"{os.path.basename(product)} is on disk and current: {os.path.basename(raw)} is not reduced again")
                 continue
         todo.append(raw)
     return todo
+
+
+def add_cards(file, cards):
+    """Write (key, value, comment) cards into the primary header of a frame."""
+    from astropy.io import fits
+    with fits.open(file, mode='update') as hdul:
+        for key, value, comment in cards:
+            hdul[0].header[key] = (value, comment)
 
 
 def main(
@@ -174,6 +186,8 @@ def main(
     cal_rvst=False,
     propid=None,
     tilt_source='arc',
+    arc_nights=ARC_NIGHTS,
+    named_arc=None,
     ):
     
     """
@@ -208,6 +222,10 @@ def main(
     tilt_source : str
         frame the slit tilt is measured on: 'arc' (default), the night's first ThAr arc; 'lfc', a comb frame of the
         night where one covers the orders of at least one fibre, otherwise the arc.
+    arc_nights : int
+        nights searched for an arc either side of `night` when it has no arc that passes the checks.
+    named_arc : str
+        raw frame (e.g. 'H201409100012') to use as the arc, from any night and whatever the checks say.
     """
 
     # Log the package version at the start of execution.
@@ -314,10 +332,8 @@ def main(
         # These may be updated later if fallback calibration files are used.
         nights['bias'] = yyyymmdd
         nights['flat'] = yyyymmdd
-        nights['arc'] = yyyymmdd
         nights['lfc'] = yyyymmdd
         nights['sci'] = yyyymmdd
-        nights['drift'] = yyyymmdd
         
         # If no bias frames exist for this night, search nearby nights.
         if not files['bias']:
@@ -356,35 +372,15 @@ def main(
             except Exception:
                 pass
        
-        # HS nights before August 2019 have no both-fibre ('Reference Fibre') arc, only a 'ThAr->Fibre P' and a
-        # 'ThAr->Fibre O' arc (both in the 'drift' list). Their wavelength arc is the sum of those two, made further down
-        # once they are bias-subtracted; no arc of another night is looked for.
-        sum_arcs = m == 'HS' and not files['arc'] and one_fibre_pair(files['drift']) is not None
+        # The arcs this run may use: those of the night, then of other nights (see arc_check). They are checked further
+        # down, once there is an order trace to extract them with.
+        try:
+            arc_search = ArcSearch(yyyymmdd, arm[0], m, base_dir, arm_colour, logger, files.pop('arc'), files.pop('drift'),
+                                   limit=arc_nights, named=named_arc)
+        except (FileNotFoundError, ValueError) as e:
+            logger.error(f"{e}: {arm_colour} {m} of {yyyymmdd} is not reduced")
+            continue
 
-        # If no arcs exist for this night, search nearby nights.
-        if not files['arc'] and not sum_arcs:
-            logger.warning(
-                f"No ARC files found for instrument: night: {yyyymmdd} in folder: {input_dir} \n    Looking elsewhere...\n"
-            )
-            # Now search to find a night with the files.
-            files['arc'], nights['arc'] = FindNearestFiles('Arc', yyyymmdd, m, base_dir, arm_colour, logger)
-            if not files['arc']:
-                logger.error(f"No ARC files within a year of {yyyymmdd}: {arm_colour} {m} is not reduced")
-                continue
-
-            # Create the corresponding output directory if needed.
-            output_dir_arc = arm_colour + "/" + nights['arc'][0:4] + "/" + nights['arc'][4:8] + "/reduced/"
-            try:
-                os.mkdir(str(base_dir + output_dir_arc))
-            except Exception:
-                pass
-
-            # The drift reference goes with the arc of the wavelength solution: the 'ThAr->Fibre P' arcs of that night.
-            nights['drift'] = nights['arc']
-            if m == 'HS':
-                files['drift'] = SortFiles(join(base_dir, arm_colour + "/" + nights['arc'][0:4] + "/" + nights['arc'][4:8] + "/raw/"),
-                                           logger, arm, mode=m, with_drift=True)[5]
-            
         # Science files are mandatory for reduction output, but pipeline does not abort here.
         if not files['sci']:
             logger.warning(
@@ -418,13 +414,11 @@ def main(
         '''
         
         # Science frames whose product is on disk, current and made with the calibrations of this run are left out
-        # (see science_frames_to_reduce): the same master bias and master flat, and the Master Wave of one of this
-        # run's arcs.
+        # (see science_frames_to_reduce): the same master bias and master flat, and the arc this run would take.
         files['sci'] = science_frames_to_reduce(
             files['sci'], output_dir, arm[0], yyyymmdd,
             {'MSTRBIAS': {master_name('bias', arm[0], nights['bias'])},
-             'MSTRFLAT': {master_name('flat', arm[0], nights['flat'], m)},
-             'MSTRWAVE': {m + "_Master_Wave_" + arm[0] + os.path.basename(a)[-17:-5] + ".fits" for a in files['arc']}})
+             'MSTRFLAT': {master_name('flat', arm[0], nights['flat'], m)}}, arc_search)
 
         # Bias and flat frames whose master is on disk and current are left out (see frames_for_master).
         files['bias'] = frames_for_master('bias', files['bias'], base_dir, arm_colour, arm[0], nights['bias'])
@@ -448,66 +442,70 @@ def main(
             except:
                 pass
         
-        # Subtract the bias from all non-bias frame types.
-        # This loop ensures the correct night's bias is used for each frame type
-        # when calibrations come from different nights.
-        files_out = {}
-        for type in ['sci', 'arc', 'lfc', 'flat', 'drift']:
-            files_type = {}
-            files_tmp = {}
-            files_tmp2 = {}
-            tmp_nights = {}
-            files_type[str(type)] = files[type]
-            tmp_nights['bias'] = nights[type]
-            if not files[type]:
-                # nothing of this type to subtract a bias from: no one-fibre arcs (always so outside HS), an HS night
-                # whose arc is made below, flats whose master is already on disk, no comb or science frames
-                files_out[type] = []
-                continue
-
-            # Use the already-constructed master bias if the nights match. The frames are written to the reduced folder of
-            # their own night, which is not the science night when the bias and this type both come from another night.
-            # Frames of this night when its bias frames were borrowed: this night has none, so master_bias is already
-            # the master bias from the nearest night.
-            if nights[type] == nights['bias'] or nights[type] == yyyymmdd:
-                files_out[type] = SubtractBias(master_bias, files_type, base_dir, arm_colour, nights[type], type).subtract()
-            else:
-                # Otherwise create a new master bias for the relevant night.
-                input_dir_tmp = str(base_dir + arm_colour + "/" + nights[type][0:4] + "/" + nights[type][4:8] + "/raw/")
-                output_dir_tmp = str(base_dir + arm_colour + "/" + nights[type][0:4] + "/" + nights[type][4:8] + "/reduced/")
-                
-                files_tmp['bias'], _, _, _, _ = SortFiles(input_dir_tmp, logger, arm, mode=m)
-                files_tmp['bias'] = frames_for_master('bias', files_tmp['bias'], base_dir, arm_colour, arm[0], nights[type])
-                files_tmp2 = L0Corrections(files_tmp, tmp_nights, nights[type], input_dir_tmp, output_dir_tmp, base_dir, arm).run()
-                
-                master_bias_tmp = MasterBias(files_tmp2['bias'], input_dir_tmp, output_dir_tmp, arm_colour, nights[type], plot).create_masterbias()
-                if master_bias_tmp is None:
-                    logger.warning(f"No master bias for {nights[type]}; the {type} frames use the master bias of {nights['bias']}")
-                    master_bias_tmp = master_bias
-                files_out[type] = SubtractBias(master_bias_tmp, files_type, base_dir, arm_colour, nights[type], type).subtract()
-
-                # Remove intermediate temporary bias frames.
-                for redundant in files_tmp2['bias']:
+        # The master bias for the frames of a night. Frames of the night the bias frames come from, and of the science night
+        # when its bias frames were borrowed (it has none of its own), take the master bias just made; frames of any
+        # other night take that night's own.
+        other_biases = {}
+        def master_bias_of(n):
+            if n in (nights['bias'], yyyymmdd):
+                return master_bias
+            if n not in other_biases:
+                input_dir_tmp, output_dir_tmp = arc_search.raw_dir(n), arc_search.reduced_dir(n)
+                frames = {'bias': SortFiles(input_dir_tmp, logger, arm, mode=m)[0]}
+                frames['bias'] = frames_for_master('bias', frames['bias'], base_dir, arm_colour, arm[0], n)
+                frames = L0Corrections(frames, {'bias': n}, n, input_dir_tmp, output_dir_tmp, base_dir, arm).run()
+                other_biases[n] = MasterBias(frames['bias'], input_dir_tmp, output_dir_tmp, arm_colour, n, plot).create_masterbias()
+                if other_biases[n] is None:
+                    logger.warning(f"No master bias for {n}; its frames use the master bias of {nights['bias']}")
+                    other_biases[n] = master_bias
+                for redundant in frames['bias']:
                     try:
                         os.remove(redundant)
-                    except:
+                    except OSError:
                         pass
-                    
+            return other_biases[n]
+
+        # Subtract the bias from all non-bias frame types. The frames are written to the reduced folder of their own night.
+        files_out = {}
+        for type in ['sci', 'lfc', 'flat']:
+            # nothing to do without frames: flats whose master is already on disk, no comb or science frames
+            files_out[type] = (SubtractBias(master_bias_of(nights[type]), {type: files[type]}, base_dir, arm_colour, nights[type], type).subtract()
+                               if files[type] else [])
+
         # Replace original files dictionary with bias-subtracted outputs.
         del files
         files = files_out
 
-        if sum_arcs:
-            try:
-                p_arc, o_arc, gap = one_fibre_pair(files['drift'])
-                files['arc'] = [summed_arc(p_arc, o_arc)]
-            except Exception as e:
-                logger.error(f"No both-fibre arc on {yyyymmdd} and the two one-fibre arcs could not be added "
-                             f"({e.__class__.__name__}: {e}): {arm_colour} {m} is not reduced")
-                continue
-            log = logger.warning if gap > MAX_ARC_PAIR_GAP_MIN else logger.info
-            log(f"No both-fibre arc on {yyyymmdd}: the wavelength arc is the sum of {os.path.basename(p_arc)} and "
-                f"{os.path.basename(o_arc)}, taken {gap:.1f} min apart ({os.path.basename(files['arc'][0])})")
+        # The arcs of a night (and the HS one-fibre arcs) corrected and bias-subtracted. An HS night before August 2019 has
+        # no both-fibre ('Reference Fibre') arc, only a 'ThAr->Fibre P' and a 'ThAr->Fibre O' arc: its arc is their sum.
+        arc_frames = []             # every arc frame made here, for the clean-up
+        def prepare_arcs(cand):
+            n = cand.night
+            os.makedirs(arc_search.reduced_dir(n), exist_ok=True)
+            got = L0Corrections({'arc': list(cand.arcs), 'drift': list(cand.drift)}, {'arc': n, 'drift': n}, n,
+                                arc_search.raw_dir(n), arc_search.reduced_dir(n), base_dir, arm).run()
+            for kind in ('arc', 'drift'):
+                if got[kind]:
+                    got[kind] = SubtractBias(master_bias_of(n), {kind: got[kind]}, base_dir, arm_colour, n, kind).subtract()
+            if cand.pair:
+                try:
+                    p_arc, o_arc, gap = one_fibre_pair(got['drift'])
+                    got['arc'] = [summed_arc(p_arc, o_arc)]
+                    log = logger.warning if gap > MAX_ARC_PAIR_GAP_MIN else logger.info
+                    log(f"No both-fibre arc on {n}: the wavelength arc is the sum of {os.path.basename(p_arc)} and "
+                        f"{os.path.basename(o_arc)}, taken {gap:.1f} min apart ({os.path.basename(got['arc'][0])})")
+                except Exception as e:
+                    logger.error(f"No both-fibre arc on {n} and the two one-fibre arcs could not be added ({e.__class__.__name__}: {e})")
+            arc_frames.extend(got['arc'] + got['drift'])
+            return got['arc'], got['drift']
+
+        # Delete the remaining intermediate files (option clean).
+        def remove_frames():
+            for file in files['sci'] + files['lfc'] + files['flat'] + arc_frames:
+                try:
+                    os.remove(file)
+                except OSError:
+                    pass
         
         # Calculate the master flat frame.
         master_flat = MasterFlat(files['flat'], nights, input_dir, output_dir, base_dir, arm_colour, yyyymmdd, m, plot).create_masterflat()
@@ -537,104 +535,131 @@ def main(
         # Remove the scattered light from the master flat (needs the trace; before the flat is rectified).
         FlatBackground(master_flat, order_file, arm_colour, m).run()
         
-        super_arc = files['arc'][0]
-        tilt_file = None
+        # The Master Wave of an arc on disk, None when it has to be made: there is none, it was made by an older recipe or
+        # with another gain, or with a slit tilt from an arc that fails the checks.
+        def current_wave(arc_file):
+            wave = os.path.dirname(arc_file) + "/" + m + "_Master_Wave_" + arm[0] + os.path.basename(arc_file)[-17:-5] + ".fits"
+            if os.path.isfile(wave) and file_is_current(wave, 'wave', gain=frame_gain(arc_file)) and not arc_search.tilt_is_bad(wave):
+                return wave
+            return None
 
-        # Tilt source. By default the night's first arc, in every mode and both arms (in HS the first 'Reference Fibre'
-        # ThAr arc, which lights both fibres). With tilt_source='lfc' the night's comb frames are tried first: a comb has
-        # several times as many lines and reaches the far red. A comb frame is used only when its lines cover the orders
-        # of at least one fibre (SlitCorrection, tilt_lines='LFC'), which at present rules out the blue arm; otherwise the
-        # arc is used. Which frames count as comb frames is decided in SortFiles alone.
-        tilt_frame = None
-        if tilt_source == 'lfc':
-            for cand in files['lfc'][:MAX_LFC_TILT_TRIES]:
-                logger.info(f"Trying comb frame as tilt source: {cand}")
-                VarExts(cand, master_bias, master_flat).run()
-                rect_cand = OrderRectification(cand, master_flat, order_file, arm_colour, m, base_dir, super_arc=cand).perform()
-                SlitCorrection(cand, header_ext, rect_cand, arm[0], m, base_dir, yyyymmdd, plot=plot, super_arc=cand, tilt_lines='LFC').correct()
-                if _osp.isfile(_osp.splitext(cand)[0] + '_Curvature.npz'):
-                    tilt_frame, order_file_rect = cand, rect_cand
-                    logger.info(f"Using comb frame as tilt source: {cand}")
-                    break
-                logger.warning(f"No tilt solution from comb frame {cand}")
-            if tilt_frame is None:
-                logger.warning(f"No comb frame gives a tilt solution for {arm_colour} {m} {yyyymmdd}; using the first arc")
-        elif tilt_source != 'arc':
-            logger.warning(f"tilt_source '{tilt_source}' not known; using the first arc")
-        if tilt_frame is None:
-            tilt_frame = super_arc
-            logger.info(f"Using the first arc of the night as tilt source: {super_arc}")
-            VarExts(super_arc, master_bias, master_flat).run()
-            order_file_rect = OrderRectification(super_arc, master_flat, order_file, arm_colour, m, base_dir, super_arc=super_arc).perform()
-            SlitCorrection(super_arc, header_ext, order_file_rect, arm[0], m, base_dir, yyyymmdd, plot=plot, super_arc=super_arc).correct()
-        tilt_file = _osp.splitext(tilt_frame)[0] + '_Curvature.npz'
-        if _osp.isfile(tilt_file):
-            order_file_rect = OrderRectification(tilt_frame, master_flat, order_file, arm_colour, m, base_dir, super_arc=tilt_frame,
-                                                 tilt_file=tilt_file, kernel=RECT_KERNEL, overwrite=True).perform()
-        else:
-            logger.error(f"No tilt solution written for {tilt_frame}; continuing with the two-pass straightening")
+        # Slit tilt and wavelength solutions from the arcs of one night. Returns the frame the tilt was measured on, the
+        # tilt file, the rectified order table and the Master Waves of the arcs that pass the checks; None when the first
+        # arc, which gives the tilt, fails them.
+        def wavelengths_from(arcs):
+            super_arc = arcs[0]
             tilt_file = None
-        super_lfc = tilt_frame     # name kept for the calls below: the frame the straightening is taken from
 
-        logger.info(f"Processing Master Flat file: {master_flat}")
-        # Rectify and tilt-correct the master flat once, since this product
-        # is reused later in the pipeline.
-        _ = OrderRectification(master_flat, master_flat, order_file, arm_colour, m, base_dir, super_arc=super_lfc, tilt_file=tilt_file, kernel=RECT_KERNEL).perform()
-        SlitCorrection(master_flat, 'RECT', order_file_rect, arm[0], m, base_dir, yyyymmdd, plot=False, super_arc=super_lfc).correct()
-        
-        # Extract the spectrum of the tilt frame. (For arcs the 'optimal' extraction uses STRAIGHT/STRAIGHT, a flat of ones, as the
-        # profile, so it is a uniform-weight sum; summing explicitly was tested in 1.3.7 and gave no better solutions.)
-        SpectralExtraction(super_lfc, master_flat, super_lfc, order_file_rect, arm_colour, m, base_dir).extraction()
-        
-        # Pre-process arc frames if a Master_Wave does not already exist.
-        for arc_file in files['arc']:
-            logger.info(f"Processing arc file: {arc_file}")
-            cal_type = 'ThAr'
-
-            # Test whether Master_Wave already exists for this arc.
-            path = os.path.dirname(arc_file)
-            obs_date = (os.path.basename(arc_file)[-17:-5])
-            dst = (path + "/" + str(m) + "_Master_Wave_" + str(arm[0]) + str(obs_date) + ".fits")
-            master_wave = [w for w in glob.glob(dst) if file_is_current(w, 'wave', gain=frame_gain(arc_file))]   # an older one, or one made with another gain, is made again
-
-            if len(master_wave) == 0:
-                VarExts(arc_file, master_bias, master_flat).run()
-                _ = OrderRectification(arc_file, master_flat, order_file, arm_colour, m, base_dir, super_arc=super_lfc, tilt_file=tilt_file, kernel=RECT_KERNEL).perform()
-                SlitCorrection(arc_file, header_ext, order_file_rect, arm[0], m, base_dir, yyyymmdd, plot=plot, super_arc=super_lfc).correct()
+            # Tilt source. By default the night's first arc, in every mode and both arms (in HS the first 'Reference Fibre'
+            # ThAr arc, which lights both fibres). With tilt_source='lfc' the night's comb frames are tried first: a comb has
+            # several times as many lines and reaches the far red. A comb frame is used only when its lines cover the orders
+            # of at least one fibre (SlitCorrection, tilt_lines='LFC'), which at present rules out the blue arm; otherwise the
+            # arc is used. Which frames count as comb frames is decided in SortFiles alone.
+            tilt_frame = None
+            if tilt_source == 'lfc':
+                for cand in files['lfc'][:MAX_LFC_TILT_TRIES]:
+                    logger.info(f"Trying comb frame as tilt source: {cand}")
+                    VarExts(cand, master_bias, master_flat).run()
+                    rect_cand = OrderRectification(cand, master_flat, order_file, arm_colour, m, base_dir, super_arc=cand).perform()
+                    SlitCorrection(cand, header_ext, rect_cand, arm[0], m, base_dir, yyyymmdd, plot=plot, super_arc=cand, tilt_lines='LFC').correct()
+                    if _osp.isfile(_osp.splitext(cand)[0] + '_Curvature.npz'):
+                        tilt_frame, order_file_rect = cand, rect_cand
+                        logger.info(f"Using comb frame as tilt source: {cand}")
+                        break
+                    logger.warning(f"No tilt solution from comb frame {cand}")
+                if tilt_frame is None:
+                    logger.warning(f"No comb frame gives a tilt solution for {arm_colour} {m} {yyyymmdd}; using the first arc")
+            elif tilt_source != 'arc':
+                logger.warning(f"tilt_source '{tilt_source}' not known; using the first arc")
+            if tilt_frame is None:
+                tilt_frame = super_arc
+                logger.info(f"Using the first arc of the night as tilt source: {super_arc}")
+                VarExts(super_arc, master_bias, master_flat).run()
+                order_file_rect = OrderRectification(super_arc, master_flat, order_file, arm_colour, m, base_dir, super_arc=super_arc).perform()
+                SlitCorrection(super_arc, header_ext, order_file_rect, arm[0], m, base_dir, yyyymmdd, plot=plot, super_arc=super_arc).correct()
+            tilt_file = _osp.splitext(tilt_frame)[0] + '_Curvature.npz'
+            if _osp.isfile(tilt_file):
+                order_file_rect = OrderRectification(tilt_frame, master_flat, order_file, arm_colour, m, base_dir, super_arc=tilt_frame,
+                                                     tilt_file=tilt_file, kernel=RECT_KERNEL, overwrite=True).perform()
             else:
-                logger.info("Arc file already processed")
+                logger.error(f"No tilt solution written for {tilt_frame}; continuing with the two-pass straightening")
+                tilt_file = None
+            super_lfc = tilt_frame     # name kept for the calls below: the frame the straightening is taken from
 
-        # Create the normalised flat for blaze correction / extraction support.
-        FlatNormalisation(master_flat, order_file_rect).normalise()
+            logger.info(f"Processing Master Flat file: {master_flat}")
+            # Rectify and tilt-correct the master flat once, since this product
+            # is reused later in the pipeline.
+            _ = OrderRectification(master_flat, master_flat, order_file, arm_colour, m, base_dir, super_arc=super_lfc, tilt_file=tilt_file, kernel=RECT_KERNEL).perform()
+            SlitCorrection(master_flat, 'RECT', order_file_rect, arm[0], m, base_dir, yyyymmdd, plot=False, super_arc=super_lfc).correct()
         
-        # Calculate the blaze using the extraction module on the master flat.
-        VarExts(master_flat, master_bias, master_flat).run()
-        SpectralExtraction(master_flat, master_flat, files['arc'][0], order_file_rect, arm_colour, m, base_dir).extraction()
+            # Extract the spectrum of the tilt frame. (For arcs the 'optimal' extraction uses STRAIGHT/STRAIGHT, a flat of ones, as the
+            # profile, so it is a uniform-weight sum; summing explicitly was tested in 1.3.7 and gave no better solutions.)
+            SpectralExtraction(super_lfc, master_flat, super_lfc, order_file_rect, arm_colour, m, base_dir).extraction()
         
-        # Process any LFC frames: variance, rectification, slit correction, extraction.
-        for lfc_file in files['lfc']:
-            logger.info(f"Processing LFC file: {lfc_file}")
-            VarExts(lfc_file, master_bias, master_flat).run()
-            _ = OrderRectification(lfc_file, master_flat, order_file, arm_colour, m, base_dir, super_arc=super_lfc, tilt_file=tilt_file, kernel=RECT_KERNEL).perform()
-            SlitCorrection(lfc_file, header_ext, order_file_rect, arm[0], m, base_dir, yyyymmdd, plot=plot, super_arc=super_lfc).correct()
-            SpectralExtraction(lfc_file, master_flat, files['arc'][0], order_file_rect, arm_colour, m, base_dir).extraction()
+            # Pre-process arc frames if a Master_Wave does not already exist.
+            for arc_file in arcs:
+                logger.info(f"Processing arc file: {arc_file}")
+                if current_wave(arc_file) is None:
+                    VarExts(arc_file, master_bias, master_flat).run()
+                    _ = OrderRectification(arc_file, master_flat, order_file, arm_colour, m, base_dir, super_arc=super_lfc, tilt_file=tilt_file, kernel=RECT_KERNEL).perform()
+                    SlitCorrection(arc_file, header_ext, order_file_rect, arm[0], m, base_dir, yyyymmdd, plot=plot, super_arc=super_lfc).correct()
+                else:
+                    logger.info("Arc file already processed")
+
+            # Create the normalised flat for blaze correction / extraction support.
+            FlatNormalisation(master_flat, order_file_rect).normalise()
+        
+            # Calculate the blaze using the extraction module on the master flat.
+            VarExts(master_flat, master_bias, master_flat).run()
+            SpectralExtraction(master_flat, master_flat, super_arc, order_file_rect, arm_colour, m, base_dir).extraction()
+        
+            # Process any LFC frames: variance, rectification, slit correction, extraction.
+            for lfc_file in files['lfc']:
+                logger.info(f"Processing LFC file: {lfc_file}")
+                VarExts(lfc_file, master_bias, master_flat).run()
+                _ = OrderRectification(lfc_file, master_flat, order_file, arm_colour, m, base_dir, super_arc=super_lfc, tilt_file=tilt_file, kernel=RECT_KERNEL).perform()
+                SlitCorrection(lfc_file, header_ext, order_file_rect, arm[0], m, base_dir, yyyymmdd, plot=plot, super_arc=super_lfc).correct()
+                SpectralExtraction(lfc_file, master_flat, super_arc, order_file_rect, arm_colour, m, base_dir).extraction()
  
-        # Extract arc frames and compute wavelength solution if needed.
-        master_waves = []
-        for arc_file in files['arc']:
-            # Test whether Master_Wave already exists for this arc.
-            path = os.path.dirname(arc_file)
-            obs_date = (os.path.basename(arc_file)[-17:-5])
-            dst = (path + "/" + str(m) + "_Master_Wave_" + str(arm[0]) + str(obs_date) + ".fits")
-            master_wave = [w for w in glob.glob(dst) if file_is_current(w, 'wave', gain=frame_gain(arc_file))]   # an older one, or one made with another gain, is made again
+            # Extract arc frames and compute wavelength solution if needed.
+            master_waves = []
+            for arc_file in arcs:
+                MasterWave = current_wave(arc_file)
+                if MasterWave is None:
+                    try:
+                        SpectralExtraction(arc_file, master_flat, arc_file, order_file_rect, arm_colour, m, base_dir,extraction_method=1).extraction()
+                        MasterWave = WavelengthCalibration(arc_file, super_arc, arm, m, base_dir, 'ThAr', plot).execute(remake=True)
+                    except Exception as e:
+                        arc_search.refuse(arc_file, f"no wavelength solution ({e.__class__.__name__}: {e})")
+                else:
+                    logger.info("Arc file already processed")
+                if MasterWave is not None and arc_search.wave_passes(arc_file, MasterWave):
+                    master_waves.append(MasterWave)
+                elif arc_file == super_arc:
+                    return None
 
-            if len(master_wave) == 0:
-                SpectralExtraction(arc_file, master_flat, arc_file, order_file_rect, arm_colour, m, base_dir,extraction_method=1).extraction()
-                MasterWave = WavelengthCalibration(arc_file, super_arc, arm, m, base_dir, cal_type, plot).execute()
-            else:
-                MasterWave = master_wave[0]
-                logger.info("Arc file already processed")
-            master_waves.append(MasterWave)
+            return super_lfc, tilt_file, order_file_rect, master_waves
+
+        # The arcs of the night, then those of the nights around it, until an arc passes the checks. One that fails before
+        # the wavelength fit is never used for the slit tilt; when the arc that gave the tilt fails after the fit, all is
+        # made again with the next.
+        solution = None
+        for cand in arc_search.nights():
+            if cand.night != yyyymmdd and not named_arc:
+                logger.warning(f"No usable {m} arc on {yyyymmdd} or nearer than {cand.night}; trying {' '.join(cand.names)}")
+            arcs, files['drift'] = prepare_arcs(cand)
+            arcs = [a for a in arcs if arc_search.frame_passes(a, order_file)]
+            while arcs and solution is None:
+                solution = wavelengths_from(arcs)
+                arcs = arcs[1:]
+            if solution is not None:
+                break
+        if solution is None:
+            arc_search.report_none()
+            if clean:
+                remove_frames()
+            continue
+        super_lfc, tilt_file, order_file_rect, master_waves = solution
 
         # HS: the drift of each science frame is measured from the ThAr in its reference fibre against a 'ThAr->Fibre P'
         # arc. Such an arc goes through the same steps as the other arcs (sum extraction) when a science frame needs it:
@@ -650,6 +675,9 @@ def main(
         # extraction, and order merging.
         for sci_file in files['sci']:
             logger.info(f"Processing Science file: {sci_file}")
+            # the arc nearest in time (W19); ARCDT in the product gives the time between them
+            MasterWave = nearest_master_wave(sci_file, master_waves)
+            add_cards(sci_file, arc_search.cards(MasterWave))
             # Which fibre holds the target (STARFIB): found on the bias-subtracted frame with the flat and its trace,
             # before anything else is done to it. HS: the other fibre is the reference fibre (ThAr, comb or dark);
             # the other modes: the other fibre is the sky fibre (the order merge follows STARFIB).
@@ -657,8 +685,6 @@ def main(
             VarExts(sci_file, master_bias, master_flat).run()
             _ = OrderRectification(sci_file, master_flat, order_file, arm_colour, m, base_dir, super_arc=super_lfc, tilt_file=tilt_file, kernel=RECT_KERNEL).perform()
             SlitCorrection(sci_file, header_ext, order_file_rect, arm[0], m, base_dir, yyyymmdd, plot=plot, super_arc=super_lfc).correct()
-            # the arc nearest in time (W19); ARCDT in the product gives the time between them
-            MasterWave = nearest_master_wave(sci_file, master_waves) or MasterWave
             if m == 'HS':
                 # the reference fibre by a plain sum, as in the drift reference arc; then the drift, which goes into the
                 # header and, when it is applied (DRIFTFLG OK or POOR FIT), into the extensions WAVE_L_DRIFT and
@@ -672,11 +698,6 @@ def main(
         
         # Optional cleanup of remaining intermediate files.
         if clean:
-            for type in ['sci', 'arc', 'lfc', 'flat', 'drift']:
-                for file in files[type]:
-                    try:
-                        os.remove(file)
-                    except:
-                        pass
+            remove_frames()
 
     return output
